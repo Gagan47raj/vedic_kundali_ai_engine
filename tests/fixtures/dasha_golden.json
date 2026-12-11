@@ -1,0 +1,95 @@
+{
+  "profile": {
+    "name": "Gagan",
+    "date_of_birth": "1999-11-16",
+    "time_of_birth": "23:30:00",
+    "place_of_birth": "Delhi, India",
+    "latitude": 28.62137,
+    "longitude": 77.2148,
+    "timezone": "Asia/Kolkata",
+    "utc_birth_datetime": "1999-11-16T18:00:00+00:00"
+  },
+  "moon_longitude": 304.384765,
+  "dasha_balance": {
+    "nakshatra_name": "Dhanishta",
+    "nakshatra_lord": "MARS",
+    "degree_in_nakshatra": 11.051432,
+    "fraction_remaining": 0.171142625,
+    "balance_years": 1.197998375,
+    "balance_days": 437.559921
+  },
+  "mahadashas": [
+    {
+      "lord": "MARS",
+      "start_date": "1999-11-16T18:00:00+00:00",
+      "end_date": "2001-01-27T07:26:17.215953+00:00",
+      "duration_years": 1.197998375,
+      "is_balance": true
+    },
+    {
+      "lord": "RAHU",
+      "start_date": "2001-01-27T07:26:17.215953+00:00",
+      "end_date": "2019-01-27T16:11:53.215953+00:00",
+      "duration_years": 18.0,
+      "is_balance": false
+    },
+    {
+      "lord": "JUPITER",
+      "start_date": "2019-01-27T16:11:53.215953+00:00",
+      "end_date": "2035-01-27T13:19:05.215953+00:00",
+      "duration_years": 16.0,
+      "is_balance": false
+    },
+    {
+      "lord": "SATURN",
+      "start_date": "2035-01-27T13:19:05.215953+00:00",
+      "end_date": "2054-01-27T03:53:53.215953+00:00",
+      "duration_years": 19.0,
+      "is_balance": false
+    },
+    {
+      "lord": "MERCURY",
+      "start_date": "2054-01-27T03:53:53.215953+00:00",
+      "end_date": "2071-01-27T06:50:17.215953+00:00",
+      "duration_years": 17.0,
+      "is_balance": false
+    },
+    {
+      "lord": "KETU",
+      "start_date": "2071-01-27T06:50:17.215953+00:00",
+      "end_date": "2078-01-26T23:34:41.215953+00:00",
+      "duration_years": 7.0,
+      "is_balance": false
+    },
+    {
+      "lord": "VENUS",
+      "start_date": "2078-01-26T23:34:41.215953+00:00",
+      "end_date": "2098-01-26T19:58:41.215953+00:00",
+      "duration_years": 20.0,
+      "is_balance": false
+    },
+    {
+      "lord": "SUN",
+      "start_date": "2098-01-26T19:58:41.215953+00:00",
+      "end_date": "2104-01-28T06:53:53.215953+00:00",
+      "duration_years": 6.0,
+      "is_balance": false
+    },
+    {
+      "lord": "MOON",
+      "start_date": "2104-01-28T06:53:53.215953+00:00",
+      "end_date": "2114-01-27T17:05:53.215953+00:00",
+      "duration_years": 10.0,
+      "is_balance": false
+    },
+    {
+      "lord": "MARS",
+      "start_date": "2114-01-27T17:05:53.215953+00:00",
+      "end_date": "2121-01-27T09:50:17.215953+00:00",
+      "duration_years": 7.0,
+      "is_balance": false
+    }
+  ],
+  "total_antardashas": 90,
+  "total_pratyantardashas": 810
+}

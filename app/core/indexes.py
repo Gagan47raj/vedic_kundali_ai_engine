@@ -1,0 +1,47 @@
+"""MongoDB collection indexes and startup initialization."""
+
+import logging
+from pymongo import ASCENDING, DESCENDING
+from pymongo.asynchronous.database import AsyncDatabase
+
+logger = logging.getLogger(__name__)
+
+
+async def ensure_indexes(db: AsyncDatabase) -> None:
+    """Create all required indexes. Idempotent: safe to run on every startup.
+
+    MongoDB's create_index is a no-op if an index with the same spec exists.
+    """
+    # users: user_id is the application-level identifier
+    await db.users.create_index(
+        [("user_id", ASCENDING)],
+        unique=True,
+        name="uq_users_user_id",
+    )
+    await db.users.create_index(
+        [("email", ASCENDING)],
+        unique=True,
+        name="uq_users_email",
+    )
+
+    # profiles: tenant-scoped queries always filter by user_id first
+    await db.profiles.create_index(
+        [("user_id", ASCENDING), ("created_at", DESCENDING)],
+        name="idx_profiles_user_created",
+    )
+    await db.profiles.create_index(
+        [("profile_id", ASCENDING)],
+        unique=True,
+        name="uq_profiles_profile_id",
+    )
+
+    # Partial unique index: at most one primary profile per user.
+    # Only documents with is_primary=true are indexed.
+    await db.profiles.create_index(
+        [("user_id", ASCENDING), ("is_primary", ASCENDING)],
+        unique=True,
+        partialFilterExpression={"is_primary": True},
+        name="uq_profiles_one_primary_per_user",
+    )
+
+    logger.info("MongoDB indexes ensured for collections: users, profiles")

@@ -1,0 +1,118 @@
+{
+  "profile": {
+    "name": "Gagan",
+    "date_of_birth": "1999-11-16",
+    "time_of_birth": "23:30:00",
+    "place_of_birth": "Delhi, India",
+    "latitude": 28.62137,
+    "longitude": 77.2148,
+    "timezone": "Asia/Kolkata",
+    "utc_birth_datetime": "1999-11-16T18:00:00+00:00"
+  },
+  "conventions": {
+    "ayanamsa": "LAHIRI",
+    "node_type": "mean",
+    "house_system": "WHOLE_SIGN",
+    "zodiac": "SIDEREAL"
+  },
+  "julian_day": 2451499.25,
+  "ayanamsa_degrees": 23.855343,
+  "ascendant": {
+    "longitude": 114.837027,
+    "sign_index": 3,
+    "degree_in_sign": 24.837027,
+    "mc_longitude": 21.191046
+  },
+  "grahas": {
+    "SUN": {
+      "longitude": 210.078549,
+      "latitude": 6.4e-5,
+      "speed_longitude": 1.007717,
+      "is_retrograde": false,
+      "nakshatra": "Vishakha",
+      "nakshatra_index": 15,
+      "pada": 4,
+      "nakshatra_lord": "Jupiter"
+    },
+    "MOON": {
+      "longitude": 304.384765,
+      "latitude": -1.863761,
+      "speed_longitude": 12.625949,
+      "is_retrograde": false,
+      "nakshatra": "Dhanishta",
+      "nakshatra_index": 22,
+      "pada": 4,
+      "nakshatra_lord": "Mars"
+    },
+    "MARS": {
+      "longitude": 268.887028,
+      "latitude": -1.564142,
+      "speed_longitude": 0.757699,
+      "is_retrograde": false,
+      "nakshatra": "Uttara Ashadha",
+      "nakshatra_index": 20,
+      "pada": 1,
+      "nakshatra_lord": "Sun"
+    },
+    "MERCURY": {
+      "longitude": 208.131337,
+      "latitude": 0.551537,
+      "speed_longitude": -1.32388,
+      "is_retrograde": true,
+      "nakshatra": "Vishakha",
+      "nakshatra_index": 15,
+      "pada": 3,
+      "nakshatra_lord": "Jupiter"
+    },
+    "JUPITER": {
+      "longitude": 3.067722,
+      "latitude": -1.482186,
+      "speed_longitude": -0.10609,
+      "is_retrograde": true,
+      "nakshatra": "Ashwini",
+      "nakshatra_index": 0,
+      "pada": 1,
+      "nakshatra_lord": "Ketu"
+    },
+    "VENUS": {
+      "longitude": 164.403784,
+      "latitude": 1.56873,
+      "speed_longitude": 1.096683,
+      "is_retrograde": false,
+      "nakshatra": "Hasta",
+      "nakshatra_index": 12,
+      "pada": 2,
+      "nakshatra_lord": "Moon"
+    },
+    "SATURN": {
+      "longitude": 19.034319,
+      "latitude": -2.604633,
+      "speed_longitude": -0.078493,
+      "is_retrograde": true,
+      "nakshatra": "Bharani",
+      "nakshatra_index": 1,
+      "pada": 2,
+      "nakshatra_lord": "Venus"
+    },
+    "RAHU": {
+      "longitude": 103.611808,
+      "latitude": 0.0,
+      "speed_longitude": -0.052992,
+      "is_retrograde": true,
+      "nakshatra": "Pushya",
+      "nakshatra_index": 7,
+      "pada": 4,
+      "nakshatra_lord": "Saturn"
+    },
+    "KETU": {
+      "longitude": 283.611808,
+      "latitude": -0.0,
+      "speed_longitude": -0.052992,
+      "is_retrograde": true,
+      "nakshatra": "Shravana",
+      "nakshatra_index": 21,
+      "pada": 2,
+      "nakshatra_lord": "Moon"
+    }
+  }
+}
