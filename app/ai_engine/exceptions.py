@@ -1,76 +1,76 @@
 """AI engine exception hierarchy.
 
-Mirrors the shape of app.core.exceptions (error_code + http_status) so it
-can be registered with the existing exception handlers unchanged. If
-app.core.exceptions uses a different base class or signature, swap the
-base class here; the rest of the AI engine depends only on these names.
+All AI exceptions subclass AppError, so the existing handlers in
+app.core.exceptions.format them with the project-standard envelope:
+
+    {"error": {"code": ..., "message": ..., "request_id": ...}}
+
+No changes to main.py or core/exceptions.py are required.
 """
 
 from __future__ import annotations
 
+from app.core.exceptions import AppError
 
-class AIEngineError(Exception):
+
+class AIEngineError(AppError):
     """Base class for all AI engine failures."""
 
-    error_code: str = "ai_engine_error"
-    http_status: int = 500
-
-    def __init__(self, message: str) -> None:
-        super().__init__(message)
-        self.message = message
+    status_code = 500
+    code = "AI_ENGINE_ERROR"
 
 
 class LLMUnavailableError(AIEngineError):
     """The configured LLM provider cannot be reached."""
 
-    error_code = "llm_unavailable"
-    http_status = 503
+    status_code = 503
+    code = "LLM_UNAVAILABLE"
 
 
 class LLMTimeoutError(AIEngineError):
     """The LLM provider did not respond within the configured timeout."""
 
-    error_code = "llm_timeout"
-    http_status = 504
+    status_code = 504
+    code = "LLM_TIMEOUT"
 
 
 class InvalidLLMResponseError(AIEngineError):
     """The LLM returned malformed or unusable output."""
 
-    error_code = "invalid_llm_response"
-    http_status = 502
+    status_code = 502
+    code = "INVALID_LLM_RESPONSE"
 
 
 class AstrologyServiceError(AIEngineError):
     """An underlying deterministic astrology service raised or returned invalid data."""
 
-    error_code = "astrology_service_error"
-    http_status = 500
+    status_code = 500
+    code = "ASTROLOGY_SERVICE_ERROR"
 
 
 class MissingChartDataError(AIEngineError):
     """The chart data required to answer the question is not available."""
 
-    error_code = "missing_chart_data"
-    http_status = 422
+    status_code = 422
+    code = "MISSING_CHART_DATA"
 
 
 class UnauthorizedProfileError(AIEngineError):
     """The profile does not belong to the authenticated user, or was not found."""
 
-    error_code = "unauthorized_profile"
-    http_status = 404
+    status_code = 404
+    code = "UNAUTHORIZED_PROFILE"
 
 
 class RetrievalError(AIEngineError):
     """The RAG retrieval subsystem failed."""
 
-    error_code = "retrieval_error"
-    http_status = 500
+    status_code = 500
+    code = "RETRIEVAL_ERROR"
 
 
 class VectorStoreUnavailableError(AIEngineError):
     """The vector database is unreachable or not initialized."""
 
-    error_code = "vector_store_unavailable"
-    http_status = 503
+    status_code = 503
+    code = "VECTOR_STORE_UNAVAILABLE"

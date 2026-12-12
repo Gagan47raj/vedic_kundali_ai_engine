@@ -106,11 +106,6 @@ class ToolRegistry:
         return list(self._records)
 
     async def call(self, name: str, **kwargs: Any) -> Any:
-        """Invoke a tool by name, enforcing the call budget.
-
-        Errors from the tool are propagated unchanged so the orchestrator
-        can decide whether to retry, fall back, or fail.
-        """
         if name not in self._tools:
             raise AstrologyServiceError(f"Unknown tool: {name}")
         if self._calls_made >= self._max_calls:
@@ -123,7 +118,7 @@ class ToolRegistry:
         try:
             result = await self._tools[name](**kwargs)
         except AIEngineError as exc:
-            self._record(name, started, success=False, code=exc.error_code)
+            self._record(name, started, success=False, code=exc.code)  # changed
             raise
         except Exception as exc:  # noqa: BLE001 - translate then re-raise
             self._record(name, started, success=False, code="unexpected")

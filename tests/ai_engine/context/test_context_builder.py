@@ -129,3 +129,28 @@ def test_context_is_json_serializable():
     assert dumped["calculation_metadata"]["ayanamsa"] == "LAHIRI"
     assert dumped["current_transits"]["reports"][0]["graha"] == "SATURN"
     assert dumped["current_dasha"]["mahadasha"]["lord"] == "JUPITER"
+
+def test_build_includes_shadbala_in_data_used(sample_d1):
+    """A fetched shadbala must appear in data_used and in the context."""
+    from app.schemas.shadbala import ShadbalaPlanetResponse, ShadbalaResponse
+
+    shadbala = ShadbalaResponse(
+        profile_id="prof_test",
+        planets={
+            "SUN": ShadbalaPlanetResponse(
+                sthana_bala=1.0, dig_bala=2.0, kala_bala=3.0,
+                cheshta_bala=4.0, naisargika_bala=5.0, drik_bala=6.0,
+                total_rupas=21.0,
+            ),
+        },
+    )
+    ctx = ContextBuilder().build(
+        profile_timezone="Asia/Kolkata",
+        d1=sample_d1,
+        shadbala=shadbala,
+    )
+    assert "SHADBALA" in ctx.data_used
+    assert ctx.planetary_analysis is not None
+    assert ctx.planetary_analysis.shadbala is not None
+    assert "SUN" in ctx.planetary_analysis.shadbala.planets
+    assert ctx.planetary_analysis.shadbala.planets["SUN"]["total_rupas"] == 21.0

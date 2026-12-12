@@ -70,6 +70,12 @@ class AISettings(BaseSettings):
         le=20000,
         description="Reject chat messages longer than this.",
     )
+    ai_effective_context_tokens: int = Field(
+        default=4096,
+        ge=1024,
+        le=32768,
+        description="Effective model context window. Used by the prompt-budget guard.",
+    )
     ai_max_tool_calls_per_request: int = Field(
         default=8,
         ge=1,

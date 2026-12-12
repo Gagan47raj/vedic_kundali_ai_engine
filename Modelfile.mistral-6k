@@ -1,0 +1,2 @@
+﻿FROM mistral:latest
+PARAMETER num_ctx 6144

@@ -45,3 +45,19 @@ async def ensure_indexes(db: AsyncDatabase) -> None:
     )
 
     logger.info("MongoDB indexes ensured for collections: users, profiles")
+
+        # conversations: tenant-scoped queries filter by user_id
+    await db.conversations.create_index(
+        [("user_id", ASCENDING), ("updated_at", DESCENDING)],
+        name="idx_conversations_user_updated",
+    )
+
+    await db.conversations.create_index(
+        [("conversation_id", ASCENDING)],
+        unique=True,
+        name="uq_conversations_conversation_id",
+    )
+    
+    logger.info(
+        "MongoDB indexes ensured for collections: users, profiles, conversations"
+    )

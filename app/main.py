@@ -7,6 +7,7 @@ from app.core.access_log import AccessLogMiddleware
 
 from fastapi import FastAPI, Request
 from starlette.middleware.base import BaseHTTPMiddleware
+from app.ai_engine.api.chat import router as ai_chat_router
 
 from app.api.v1 import api_router, root_router
 from app.core.config import get_settings
@@ -80,6 +81,10 @@ OPENAPI_TAGS = [
     "name": "cosmic",
     "description": "Heliocentric, geocentric, and orbital planetary data.",
 },
+    {
+        "name": "ai",
+        "description": "Conversational astrology interpretation (LLM-backed, chart-grounded).",
+    },
 ]
 
 app = FastAPI(
@@ -116,6 +121,8 @@ register_exception_handlers(app)
 
 app.include_router(api_router, prefix="/api/v1")
 app.include_router(root_router, prefix="/api/v1")
+app.include_router(ai_chat_router, prefix="/api/v1", tags=["ai"])
+
 
 
 @app.get("/health", tags=["health"])

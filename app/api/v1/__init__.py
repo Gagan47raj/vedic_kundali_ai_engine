@@ -37,18 +37,15 @@ ENDPOINT_LIST: list[EndpointInfo] = [
     EndpointInfo(path="/api/v1/compatibility/ashtakoota", method="POST", description="Ashtakoota", tags=["compatibility"]),
     EndpointInfo(path="/api/v1/compatibility/manglik", method="POST", description="Manglik", tags=["compatibility"]),
     EndpointInfo(path="/api/v1/compatibility/report", method="POST", description="Full report", tags=["compatibility"]),
-    EndpointInfo(
-    path="/api/v1/cosmic/health",
-    method="GET",
-    description="Cosmic API health check",
-    tags=["cosmic"],
-),
+    EndpointInfo(path="/api/v1/cosmic/health", method="GET", description="Cosmic API health check", tags=["cosmic"],),
+
 EndpointInfo(
     path="/api/v1/cosmic/heliocentric",
     method="GET",
     description="Heliocentric planetary positions",
     tags=["cosmic"],
 ),
+
 EndpointInfo(
     path="/api/v1/cosmic/geocentric",
     method="GET",

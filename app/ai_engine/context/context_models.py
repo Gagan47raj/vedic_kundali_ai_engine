@@ -239,6 +239,36 @@ class DataAvailability(BaseModel):
 # Top-level context
 # ---------------------------------------------------------------------------
 
+class ShadbalaContext(BaseModel):
+    """Per-planet shadbala summary."""
+    model_config = ConfigDict(extra="forbid")
+
+    planets: dict[str, dict[str, float]]
+
+
+class AvasthaContext(BaseModel):
+    """Per-planet avastha summary."""
+    model_config = ConfigDict(extra="forbid")
+
+    planets: dict[str, dict]
+
+
+class PlanetaryAnalysisContext(BaseModel):
+    """Aggregated planetary analysis results from any of the analysis tools.
+
+    All sub-fields are optional: a plan for `general_question` calls none
+    of these tools, while `planet_analysis` calls shadbala and avastha.
+
+    Only populated fields are emitted in data_used. Keys are the tool
+    names, so a future reader knows which analysis produced which data.
+    """
+    model_config = ConfigDict(extra="forbid")
+
+    shadbala: ShadbalaContext | None = None
+    avastha: AvasthaContext | None = None
+    vimsopaka_bala: dict | None = None
+    bhavabala: dict | None = None
+
 
 class ChartContext(BaseModel):
     """Structured context handed to the LLM orchestrator.
@@ -255,6 +285,8 @@ class ChartContext(BaseModel):
     current_transits: CurrentTransitsContext | None = None
     data_availability: DataAvailability
     data_used: list[str] = Field(default_factory=list)
+    planetary_analysis: PlanetaryAnalysisContext | None = None
+
 
 
 # Convenience alias used in resolver output typing.

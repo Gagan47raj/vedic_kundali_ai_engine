@@ -47,6 +47,10 @@ class ContextBuilder:
         d1: D1ChartResponse | None,
         active_dasha: ActiveDashaResponse | None = None,
         transit_houses: TransitHousesResponse | None = None,
+        shadbala=None,
+        avastha=None,
+        vimsopaka_bala=None,
+        bhavabala=None,
     ) -> ChartContext:
         """Combine responses into a ChartContext.
 
@@ -78,17 +82,85 @@ class ContextBuilder:
             self._build_transits(transit_houses) if transit_houses is not None else None
         )
 
+        data_used = ["D1"]
+        if dasha_ctx is not None:
+            data_used.append("ACTIVE_DASHA")
+        if transits_ctx is not None:
+            data_used.append("TRANSIT_HOUSES")
+
+        analysis = None
+        
+        analysis_sources: list[str] = []
+        if any(x is not None for x in (shadbala, avastha, vimsopaka_bala, bhavabala)):
+            from app.ai_engine.context.context_models import (
+                AvasthaContext,
+                PlanetaryAnalysisContext,
+                ShadbalaContext,
+            )
+
+            shadbala_ctx = None
+            if shadbala is not None:
+                shadbala_ctx = ShadbalaContext(
+                    planets={
+                        k: {
+                            "sthana_bala": round(v.sthana_bala, 2),
+                            "dig_bala": v.dig_bala,
+                            "kala_bala": v.kala_bala,
+                            "cheshta_bala": v.cheshta_bala,
+                            "naisargika_bala": v.naisargika_bala,
+                            "drik_bala": round(v.drik_bala, 2),
+                            "total_rupas": round(v.total_rupas, 2),
+                        }
+                        for k, v in shadbala.planets.items()
+                    }
+                )
+
+                data_used.append("SHADBALA")
+                # analysis_sources.append("SHADBALA")
+
+            avastha_ctx = None
+            if avastha is not None:
+                avastha_ctx = AvasthaContext(
+                    planets={
+                        k: {
+                            "baladi": v.baladi.avastha,
+                            "deepthadi": v.deepthadi.avastha,
+                            "dignity": v.deepthadi.dignity_primary,
+                        }
+                        for k, v in avastha.planets.items()
+                    }
+                )
+                data_used.append("AVASTHA")
+
+                # analysis_sources.append("AVASTHA")
+
+            vimsopaka_dump = None
+            if vimsopaka_bala is not None:
+                vimsopaka_dump = vimsopaka_bala.model_dump(mode="json")
+                # analysis_sources.append("VIMSOPAKA_BALA")
+                data_used.append("VIMSOPAKA_BALA")
+
+            bhavabala_dump = None
+            if bhavabala is not None:
+                bhavabala_dump = bhavabala.model_dump(mode="json")
+                # analysis_sources.append("BHAVABALA")
+                data_used.append("BHAVABALA")
+
+            analysis = PlanetaryAnalysisContext(
+                shadbala=shadbala_ctx,
+                avastha=avastha_ctx,
+                vimsopaka_bala=vimsopaka_dump,
+                bhavabala=bhavabala_dump,
+            )
+            # data_used.extend(analysis_sources)
+
         availability = DataAvailability(
             d1_available=True,
             dasha_available=dasha_ctx is not None,
             transits_available=transits_ctx is not None,
         )
 
-        data_used = ["D1"]
-        if dasha_ctx is not None:
-            data_used.append("ACTIVE_DASHA")
-        if transits_ctx is not None:
-            data_used.append("TRANSIT_HOUSES")
+        
 
         metadata = CalculationMetadata(
             generated_at=generated_at,
@@ -104,6 +176,7 @@ class ContextBuilder:
             natal_chart=natal,
             current_dasha=dasha_ctx,
             current_transits=transits_ctx,
+            planetary_analysis=analysis,
             data_availability=availability,
             data_used=data_used,
         )

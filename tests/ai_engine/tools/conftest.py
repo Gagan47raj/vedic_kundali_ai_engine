@@ -97,7 +97,17 @@ class FakeChartService:
     async def get_shadbala(self, *, profile_id: str, user_id: str):
         if await self._ps.get_profile(profile_id=profile_id, user_id=user_id) is None:
             return None
-        return SimpleNamespace(profile_id=profile_id, planets={})
+        from app.schemas.shadbala import ShadbalaPlanetResponse, ShadbalaResponse
+        return ShadbalaResponse(
+            profile_id=profile_id,
+            planets={
+                "SUN": ShadbalaPlanetResponse(
+                    sthana_bala=1.0, dig_bala=2.0, kala_bala=3.0,
+                    cheshta_bala=4.0, naisargika_bala=5.0, drik_bala=6.0,
+                    total_rupas=21.0,
+                ),
+            },
+        )
 
     async def get_bhavabala(self, *, profile_id: str, user_id: str):
         if await self._ps.get_profile(profile_id=profile_id, user_id=user_id) is None:
@@ -188,21 +198,61 @@ class FakeTransitService:
 
 
 class FakeCompatibilityService:
-    """Raises ValueError for unknown partner, as the real service does."""
+    """Raises ValueError for unknown partner, as the real service does.
+
+    On success, returns a schema-valid CompatibilityReportResponse. The
+    previous version passed None for ashtakoota/manglik; Pydantic v2
+    correctly rejected that, so the fake is fixed to build real nested
+    response objects.
+    """
 
     def __init__(self, profile_service: FakeProfileService) -> None:
         self._ps = profile_service
 
     async def get_full_report(self, *, user_id, request):
-        from app.schemas.compatibility import CompatibilityReportResponse
+        from app.schemas.compatibility import (
+            AshtakootaResponse,
+            CompatibilityReportResponse,
+            ManglikPairResponse,
+            ManglikStatusResponse,
+        )
+
         for pid in (request.bride_profile_id, request.groom_profile_id):
             if await self._ps.get_profile(profile_id=pid, user_id=user_id) is None:
                 raise ValueError(f"{pid} profile not found")
+
+        ashtakoota = AshtakootaResponse(
+            bride_name="A",
+            groom_name="B",
+            varna=1,
+            vashya=2,
+            tara=3,
+            yoni=4,
+            graha_maitri=5,
+            gana=6,
+            bhakoot=7,
+            nadi=8,
+            total=36,
+        )
+        manglik_status = ManglikStatusResponse(
+            is_manglik=False,
+            severity="none",
+            house=None,
+            description="Not Manglik",
+        )
+        manglik = ManglikPairResponse(
+            bride_name="A",
+            groom_name="B",
+            bride_status=manglik_status,
+            groom_status=manglik_status,
+            compatibility="good",
+            recommendation="proceed",
+        )
         return CompatibilityReportResponse(
             bride_name="A",
             groom_name="B",
-            ashtakoota=None,  # type: ignore[arg-type]
-            manglik=None,     # type: ignore[arg-type]
+            ashtakoota=ashtakoota,
+            manglik=manglik,
             overall_verdict="ok",
             recommendation="ok",
         )
