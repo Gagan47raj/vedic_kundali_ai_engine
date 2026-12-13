@@ -45,8 +45,8 @@ async def test_divisional_chart_supported_type(chart_service):
         user_id=AUTH_USER,
         chart_type="d9",
     )
-    assert result.chart_type == "D9"
-    assert chart_service.divisional_calls == ["D9"]
+    assert result.chart_type == "d9"
+    assert chart_service.divisional_calls == ["d9"]
 
 
 @pytest.mark.asyncio

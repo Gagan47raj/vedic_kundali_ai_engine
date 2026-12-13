@@ -51,6 +51,10 @@ class ContextBuilder:
         avastha=None,
         vimsopaka_bala=None,
         bhavabala=None,
+        yogas=None,
+        doshas=None,
+        divisional: dict | None = None,
+        panchanga=None,
     ) -> ChartContext:
         """Combine responses into a ChartContext.
 
@@ -154,6 +158,58 @@ class ContextBuilder:
             )
             # data_used.extend(analysis_sources)
 
+        extras: dict[str, dict] = {}
+        if yogas is not None:
+            extras["yogas"] = {
+                "total": yogas.total,
+                "items": [
+                    {
+                        "name": y.name,
+                        "category": y.category,
+                        "planets": y.planets,
+                        "strength": y.strength,
+                        "description": y.description,
+                    }
+                    for y in yogas.yogas
+                ],
+            }
+            data_used.append("YOGAS")
+        if doshas is not None:
+            extras["doshas"] = {
+                "total": doshas.total,
+                "items": [
+                    {
+                        "name": x.name,
+                        "severity": x.severity,
+                        "planets": x.planets,
+                        "houses": x.houses,
+                        "description": x.description,
+                    }
+                    for x in doshas.doshas
+                ],
+            }
+            data_used.append("DOSHAS")
+        for chart_type, dc in (divisional or {}).items():
+            # Compact: sign per planet only, not raw longitudes.
+            extras[chart_type] = {
+                "ascendant": dc.ascendant_sign_name,
+                "planets": {
+                    g: p.divisional_sign_name for g, p in dc.placements.items()
+                },
+            }
+            data_used.append(chart_type)
+        if panchanga is not None:
+            extras["panchanga"] = {
+                "tithi": panchanga.tithi.tithi_name,
+                "paksha": panchanga.tithi.paksha,
+                "nakshatra": panchanga.nakshatra.nakshatra_name,
+                "pada": panchanga.nakshatra.pada,
+                "yoga": panchanga.yoga.yoga_name,
+                "karana": panchanga.karana.karana_name,
+                "vara": panchanga.vara.vara_name,
+            }
+            data_used.append("PANCHANGA")
+
         availability = DataAvailability(
             d1_available=True,
             dasha_available=dasha_ctx is not None,
@@ -179,6 +235,7 @@ class ContextBuilder:
             planetary_analysis=analysis,
             data_availability=availability,
             data_used=data_used,
+            extras=extras,
         )
 
     # ------------------------------------------------------------------

@@ -46,6 +46,17 @@ async def ensure_indexes(db: AsyncDatabase) -> None:
 
     logger.info("MongoDB indexes ensured for collections: users, profiles")
 
+    # kundali_snapshots: exactly one stored kundali per profile
+    await db.kundali_snapshots.create_index(
+        [("profile_id", ASCENDING)],
+        unique=True,
+        name="uq_kundali_snapshots_profile_id",
+    )
+    await db.kundali_snapshots.create_index(
+        [("user_id", ASCENDING)],
+        name="idx_kundali_snapshots_user",
+    )
+
         # conversations: tenant-scoped queries filter by user_id
     await db.conversations.create_index(
         [("user_id", ASCENDING), ("updated_at", DESCENDING)],

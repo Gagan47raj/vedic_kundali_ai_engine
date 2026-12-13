@@ -22,6 +22,7 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import datetime, timezone
+from fastapi.responses import StreamingResponse
 
 from fastapi import APIRouter, Depends, status
 
@@ -124,6 +125,53 @@ async def chat(
         ],
         intent=result.intent,
         generated_at=result.generated_at,
+    )
+
+@router.post(
+    "/ai/chat/stream",
+    summary="Stream a chat answer as Server-Sent Events.",
+    responses={
+        200: {"content": {"text/event-stream": {}}},
+        404: {"description": "Profile not found or not owned."},
+        422: {"description": "Chart data unavailable or prompt too large."},
+        503: {"description": "LLM unavailable or AI engine disabled."},
+    },
+)
+async def chat_stream(
+    body: ChatRequest,
+    user_id: str = Depends(get_current_user_id),
+    orchestrator: Orchestrator = Depends(get_orchestrator),
+    settings: AISettings = Depends(get_ai_settings),
+) -> StreamingResponse:
+    """Stream the answer as SSE.
+
+    Emits:
+      data: {"type":"start","conversation_id":"...","message_id":"...","intent":"..."}
+      data: {"type":"delta","content":"..."}
+      ...
+      data: {"type":"done","data_used":[...],"tool_calls":[...],"language":"..."}
+      data: [DONE]
+    """
+    if len(body.message) > settings.ai_max_message_chars:
+        from app.ai_engine.exceptions import AstrologyServiceError
+        raise AstrologyServiceError(
+            f"Message too long ({len(body.message)} chars; "
+            f"limit {settings.ai_max_message_chars})."
+        )
+
+    return StreamingResponse(
+        orchestrator.answer_stream(
+            profile_id=body.profile_id,
+            user_id=user_id,
+            question=body.message,
+            language=body.language,
+            conversation_id=body.conversation_id,
+        ),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 

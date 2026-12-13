@@ -286,6 +286,9 @@ class ChartContext(BaseModel):
     data_availability: DataAvailability
     data_used: list[str] = Field(default_factory=list)
     planetary_analysis: PlanetaryAnalysisContext | None = None
+    # Compact extras read from the stored snapshot: yogas, doshas,
+    # divisional charts (D9/D10), panchanga.
+    extras: dict[str, dict] = Field(default_factory=dict)
 
 
 

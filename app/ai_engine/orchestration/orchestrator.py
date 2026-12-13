@@ -1,34 +1,46 @@
-
 """Orchestrator: intent -> tools -> context -> prompt -> LLM -> answer.
 
-The orchestrator is the only component that knows how a chat request
-flows end-to-end. It does not calculate, own authentication, or persist
-data directly. Those responsibilities belong to services, dependencies,
-and conversation memory respectively.
+Two entry points:
+- answer(): non-streaming. Returns ChatAnswer.
+- answer_stream(): streaming. Yields SSE events (StartEvent, DeltaEvent,
+  DoneEvent).
+
+Both call the same internal _prepare() to build the prompt, ensuring
+the streaming and non-streaming paths are semantically identical.
 """
 
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, AsyncIterator
 
 from app.ai_engine.config import AISettings, get_ai_settings
 from app.ai_engine.context.context_builder import ContextBuilder
-from app.ai_engine.context.context_resolver import resolve_intent
+from app.ai_engine.context.context_models import ChartContext
+from app.ai_engine.context.context_resolver import (
+    IntentResolution,
+    resolve_intent,
+)
 from app.ai_engine.exceptions import (
     AIEngineError,
     AstrologyServiceError,
     LLMUnavailableError,
+    UnauthorizedProfileError,
 )
-from app.ai_engine.llm.base import LLMProvider
+from app.ai_engine.llm.base import LLMProvider, Message
 from app.ai_engine.memory.conversation_memory import ConversationMemory
 from app.ai_engine.orchestration.workflow_router import (
     PlanContext,
     plan_tools,
 )
 from app.ai_engine.prompts.interpretation_prompt import build_messages
+from app.ai_engine.schemas.chat_stream import (
+    DeltaEvent,
+    DoneEvent,
+    StartEvent,
+)
 from app.ai_engine.tools.tool_registry import ToolRegistry
 from app.services.chart_service import ChartService
 from app.services.dasha_service import DashaService
@@ -40,23 +52,30 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class ChatAnswer:
-    """Structured result of one orchestration run."""
-
     answer: str
     language: str
     data_used: list[str]
-    sources: list[dict[str, Any]] = field(default_factory=list)
-    tool_calls: list[dict[str, Any]] = field(default_factory=list)
-    intent: str = "general_question"
-    conversation_id: str | None = None
-    generated_at: datetime = field(
-        default_factory=lambda: datetime.now(timezone.utc)
-    )
+    sources: list[dict[str, Any]]
+    tool_calls: list[dict[str, Any]]
+    intent: str
+    conversation_id: str | None
+    generated_at: datetime
+
+
+@dataclass
+class _PreparedTurn:
+    """Everything needed to call the LLM, produced by _prepare()."""
+
+    messages: list[Message]
+    context: ChartContext
+    resolution: IntentResolution
+    conversation_id: str | None
+    conversation: Any  # ConversationDocument | None
+    tool_calls: list[dict[str, Any]]
+    profile_timezone: str
 
 
 class Orchestrator:
-    """Runs one chat turn end to end."""
-
     def __init__(
         self,
         *,
@@ -66,6 +85,7 @@ class Orchestrator:
         dasha_service: DashaService,
         transit_service: TransitService,
         profile_service: ProfileService,
+        snapshot_service=None,
         memory: ConversationMemory | None = None,
         settings: AISettings | None = None,
     ) -> None:
@@ -75,25 +95,13 @@ class Orchestrator:
         self._dasha_service = dasha_service
         self._transit_service = transit_service
         self._profile_service = profile_service
+        self._snapshot_service = snapshot_service
         self._memory = memory
         self._settings = settings or get_ai_settings()
 
-    async def _repo_update_title(
-        self,
-        *,
-        conversation_id: str,
-        user_id: str,
-        title: str,
-    ) -> None:
-        """Update the conversation title when memory is configured."""
-        if self._memory is None:
-            return
-
-        await self._memory._repo.update_title(
-            conversation_id=conversation_id,
-            user_id=user_id,
-            title=title,
-        )
+    # ------------------------------------------------------------------
+    # Public entry points
+    # ------------------------------------------------------------------
 
     async def answer(
         self,
@@ -104,18 +112,128 @@ class Orchestrator:
         language: str = "auto",
         conversation_id: str | None = None,
     ) -> ChatAnswer:
-        """Answer one question. Raises AIEngineError on failure."""
+        prepared = await self._prepare(
+            profile_id=profile_id,
+            user_id=user_id,
+            question=question,
+            language=language,
+            conversation_id=conversation_id,
+        )
 
+        try:
+            llm_response = await self._llm.generate(
+                messages=prepared.messages,
+            )
+        except AIEngineError:
+            raise
+        except Exception as exc:
+            logger.exception("Unexpected LLM generation failure")
+            raise LLMUnavailableError(
+                f"LLM call failed unexpectedly: {exc}"
+            ) from exc
+
+        await self._persist(
+            prepared=prepared,
+            user_id=user_id,
+            question=question,
+            assistant_text=llm_response.text,
+        )
+
+        return ChatAnswer(
+            answer=llm_response.text,
+            language=prepared.resolution.language,
+            data_used=prepared.context.data_used,
+            sources=[],
+            tool_calls=prepared.tool_calls,
+            intent=prepared.resolution.intent,
+            conversation_id=prepared.conversation_id,
+            generated_at=datetime.now(timezone.utc),
+        )
+
+    async def answer_stream(
+        self,
+        *,
+        profile_id: str,
+        user_id: str,
+        question: str,
+        language: str = "auto",
+        conversation_id: str | None = None,
+    ) -> AsyncIterator[str]:
+        """Yield Server-Sent Events for one chat turn.
+
+        The stream is a sequence of `data: {json}\\n\\n` lines followed by
+        a terminal `data: [DONE]\\n\\n`. The caller (the endpoint) wraps
+        this in StreamingResponse with media_type=text/event-stream.
+        """
+        prepared = await self._prepare(
+            profile_id=profile_id,
+            user_id=user_id,
+            question=question,
+            language=language,
+            conversation_id=conversation_id,
+        )
+
+        message_id = f"msg_{_random_suffix()}"
+
+        start = StartEvent(
+            conversation_id=prepared.conversation_id or "",
+            message_id=message_id,
+            intent=prepared.resolution.intent,
+        )
+        yield _sse(start.model_dump_json())
+
+        accumulated = ""
+        try:
+            async for delta in self._llm.generate_stream(
+                messages=prepared.messages,
+            ):
+                if not delta:
+                    continue
+                accumulated += delta
+                yield _sse(DeltaEvent(content=delta).model_dump_json())
+        except AIEngineError:
+            raise
+        except Exception as exc:
+            logger.exception("Unexpected LLM stream failure")
+            raise LLMUnavailableError(
+                f"LLM stream failed: {exc}"
+            ) from exc
+
+        # Persist only after the stream completes, so a client disconnect
+        # mid-stream does not leave a partial message in memory.
+        await self._persist(
+            prepared=prepared,
+            user_id=user_id,
+            question=question,
+            assistant_text=accumulated,
+        )
+
+        done = DoneEvent(
+            data_used=prepared.context.data_used,
+            tool_calls=prepared.tool_calls,
+            language=prepared.resolution.language,
+        )
+        yield _sse(done.model_dump_json())
+        yield "data: [DONE]\n\n"
+
+    # ------------------------------------------------------------------
+    # Internal: prepare everything up to the LLM call
+    # ------------------------------------------------------------------
+
+    async def _prepare(
+        self,
+        *,
+        profile_id: str,
+        user_id: str,
+        question: str,
+        language: str,
+        conversation_id: str | None,
+    ) -> _PreparedTurn:
         if not question or not question.strip():
             raise AstrologyServiceError("Empty question.")
 
         now = datetime.now(timezone.utc)
-
-        resolution = resolve_intent(
-            question,
-            requested_language=language,
-        )
-
+        resolution = resolve_intent(question, requested_language=language)
         logger.info(
             "orchestrator: intent resolved",
             extra={
@@ -125,65 +243,70 @@ class Orchestrator:
             },
         )
 
-        # Fetch profile once. Ownership is enforced by the service.
         profile = await self._profile_service.get_profile(
-            profile_id=profile_id,
-            user_id=user_id,
+            profile_id=profile_id, user_id=user_id
         )
-
         if profile is None:
-            from app.ai_engine.exceptions import UnauthorizedProfileError
-
             raise UnauthorizedProfileError(
                 f"Profile not found or not accessible: {profile_id}"
             )
 
-        registry = ToolRegistry.build()
-        plan = plan_tools(resolution, now=now)
-
-        plan_ctx = PlanContext(
-            profile_id=profile_id,
-            user_id=user_id,
-            now=now,
-        )
-
-        # Load or create conversation.
+        # Load or create the conversation.
         conversation = None
-
         if self._memory is not None:
             if conversation_id:
                 conversation = await self._memory.load(
-                    conversation_id=conversation_id,
-                    user_id=user_id,
+                    conversation_id=conversation_id, user_id=user_id
                 )
-
                 if conversation is None:
-                    from app.ai_engine.exceptions import (
-                        UnauthorizedProfileError,
-                    )
-
                     raise UnauthorizedProfileError(
                         f"Conversation not found or not owned: "
                         f"{conversation_id}"
                     )
             else:
                 conversation = await self._memory.create(
-                    user_id=user_id,
-                    profile_id=profile_id,
+                    user_id=user_id, profile_id=profile_id
                 )
-
                 conversation_id = conversation.conversation_id
 
         # Execute the planned tools.
+                # Execute the planned tools, preferring the snapshot cache when it
+        # is available. The snapshot gives us D1, divisional charts,
+        # shadbala, bhavabala, vimsopaka, avastha, panchanga,
+        # ashtakavarga, yogas, doshas, and the Dasha tree in one Mongo
+        # read. We use it for the four context fields that ChartContext
+        # currently models (D1, active dasha, shadbala, avastha) and fall
+        # back to tool calls for the rest.
+        registry = ToolRegistry.build()
+        plan = plan_tools(resolution, now=now)
+        plan_ctx = PlanContext(
+            profile_id=profile_id, user_id=user_id, now=now
+        )
         results: dict[str, Any] = {}
 
-        for item in plan:
-            kwargs = item.args_builder(plan_ctx)
+        snapshot = None
+        if self._snapshot_service is not None:
+            snapshot = await self._snapshot_service.get_or_build(
+                profile_id=profile_id, user_id=user_id
+            )
 
+        if snapshot is not None:
+            results["get_birth_chart"] = snapshot.d1
+            results["get_shadbala"] = snapshot.shadbala
+            results["get_avastha"] = snapshot.avastha
+            active = snapshot.active_dasha(now)
+            if active is not None:
+                results["get_active_dasha"] = active
+
+        # Tools whose data we already have from the snapshot are skipped;
+        # the others are dispatched through the registry as before.
+        snapshot_supplied = set(results.keys())
+        for item in plan:
+            if item.tool_name in snapshot_supplied:
+                continue
+            kwargs = item.args_builder(plan_ctx)
             results[item.tool_name] = await self._dispatch(
-                registry,
-                item.tool_name,
-                **kwargs,
+                registry, item.tool_name, **kwargs
             )
 
         # Build chart context.
@@ -198,7 +321,7 @@ class Orchestrator:
             bhavabala=results.get("get_bhavabala"),
         )
 
-        # Prepare conversation history.
+        # Conversation history for the prompt.
         history = (
             ConversationMemory.history_for_prompt(conversation)
             if self._memory is not None and conversation is not None
@@ -212,102 +335,82 @@ class Orchestrator:
             conversation_history=history,
         )
 
+        # Prompt budget guard.
         estimated_tokens = sum(len(m["content"]) for m in messages) // 4
-        effective_ctx = getattr(self._settings, "ai_effective_context_tokens", None) \
-                        or self._settings.ai_max_context_tokens
-        if estimated_tokens > effective_ctx:
+        effective = getattr(
+            self._settings, "ai_effective_context_tokens", None
+        ) or self._settings.ai_max_context_tokens
+        if estimated_tokens > effective:
             raise AstrologyServiceError(
                 f"Prompt too large ({estimated_tokens} estimated tokens; "
-                f"limit {effective_ctx}). This is a planning bug, not a "
-                f"user error. Reduce context or use a larger-context model."
+                f"limit {effective}). This is a planning bug."
             )
 
-        # Generate LLM response.
-        try:
-            llm_response = await self._llm.generate(
-                messages=messages,
-            )
+        tool_calls = [
+            {
+                "tool": rec.tool_name,
+                "duration_ms": rec.duration_ms,
+                "succeeded": rec.succeeded,
+            }
+            for rec in registry.records
+        ]
 
-        except AIEngineError:
-            raise
-
-        except Exception as exc:
-            logger.exception("Unexpected LLM generation failure")
-
-            raise LLMUnavailableError(
-                f"LLM call failed unexpectedly: {exc}"
-            ) from exc
-
-        # Persist conversation messages.
-        if self._memory is not None and conversation_id is not None:
-            await self._memory.append_user_message(
-                conversation_id=conversation_id,
-                user_id=user_id,
-                content=question,
-                language=resolution.language,
-                intent=resolution.intent,
-                data_used=context.data_used,
-            )
-
-            await self._memory.append_assistant_message(
-                conversation_id=conversation_id,
-                user_id=user_id,
-                content=llm_response.text,
-                language=resolution.language,
-                intent=resolution.intent,
-                data_used=context.data_used,
-            )
-
-            # Auto-title on the first turn.
-            if conversation is not None and len(conversation.messages) == 0:
-                await self._repo_update_title(
-                    conversation_id=conversation_id,
-                    user_id=user_id,
-                    title=ConversationMemory.derive_title(question),
-                )
-
-        return ChatAnswer(
-            answer=llm_response.text,
-            language=resolution.language,
-            data_used=context.data_used,
-            sources=[],
-            tool_calls=[
-                {
-                    "tool": rec.tool_name,
-                    "duration_ms": rec.duration_ms,
-                    "succeeded": rec.succeeded,
-                }
-                for rec in registry.records
-            ],
-            intent=resolution.intent,
+        return _PreparedTurn(
+            messages=messages,
+            context=context,
+            resolution=resolution,
             conversation_id=conversation_id,
-            generated_at=datetime.now(timezone.utc),
+            conversation=conversation,
+            tool_calls=tool_calls,
+            profile_timezone=profile.timezone,
         )
 
-    async def _dispatch(
+    async def _persist(
         self,
-        registry: ToolRegistry,
-        tool_name: str,
-        **kwargs: Any,
+        *,
+        prepared: _PreparedTurn,
+        user_id: str,
+        question: str,
+        assistant_text: str,
+    ) -> None:
+        if self._memory is None or prepared.conversation_id is None:
+            return
+        await self._memory.append_user_message(
+            conversation_id=prepared.conversation_id,
+            user_id=user_id,
+            content=question,
+            language=prepared.resolution.language,
+            intent=prepared.resolution.intent,
+            data_used=prepared.context.data_used,
+        )
+        await self._memory.append_assistant_message(
+            conversation_id=prepared.conversation_id,
+            user_id=user_id,
+            content=assistant_text,
+            language=prepared.resolution.language,
+            intent=prepared.resolution.intent,
+            data_used=prepared.context.data_used,
+        )
+        if prepared.conversation is not None and not prepared.conversation.messages:
+            await self._memory._repo.update_title(
+                conversation_id=prepared.conversation_id,
+                user_id=user_id,
+                title=ConversationMemory.derive_title(question),
+            )
+
+    async def _dispatch(
+        self, registry: ToolRegistry, tool_name: str, **kwargs: Any
     ) -> Any:
-        """Call a tool via the registry, injecting service dependencies."""
-
         service_kwargs = self._service_kwargs(tool_name)
-
         return await registry.call(
-            tool_name,
-            **service_kwargs,
-            **kwargs,
+            tool_name, **service_kwargs, **kwargs
         )
 
     def _service_kwargs(self, tool_name: str) -> dict[str, Any]:
-        """Return only the service dependencies required by each tool."""
-
         if tool_name.startswith(
             ("get_birth_chart", "get_divisional_chart")
         ):
             return {"chart_service": self._chart_service}
-
         if tool_name.startswith(
             ("get_active_dasha", "get_dasha_timeline")
         ):
@@ -315,10 +418,8 @@ class Orchestrator:
                 "dasha_service": self._dasha_service,
                 "profile_service": self._profile_service,
             }
-
         if tool_name.startswith("get_transit_"):
             return {"transit_service": self._transit_service}
-
         chart_tools = {
             "get_shadbala",
             "get_bhavabala",
@@ -329,11 +430,17 @@ class Orchestrator:
             "get_yogas",
             "get_doshas",
         }
-
         if tool_name in chart_tools:
             return {"chart_service": self._chart_service}
-
-        # Compatibility is not yet wired into the orchestrator.
         raise AstrologyServiceError(
             f"No service mapping for tool: {tool_name}"
         )
+
+
+def _sse(json_payload: str) -> str:
+    return f"data: {json_payload}\n\n"
+
+
+def _random_suffix() -> str:
+    import secrets
+    return secrets.token_hex(16)

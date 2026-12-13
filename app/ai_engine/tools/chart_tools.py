@@ -51,7 +51,7 @@ async def get_divisional_chart(
         )
     try:
         result = await chart_service.get_divisional_chart(
-            profile_id=profile_id, user_id=user_id, chart_type=normalized
+            profile_id=profile_id, user_id=user_id, chart_type=normalized.lower()
         )
     except ValueError as exc:
         # get_builder returned None for an unsupported type. Should not

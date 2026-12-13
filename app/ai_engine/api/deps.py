@@ -19,8 +19,10 @@ from app.ai_engine.orchestration.orchestrator import Orchestrator
 from app.api.v1.deps import (
     get_chart_service,
     get_dasha_service,
+    get_kundali_snapshot_service,
     get_profile_service,
 )
+from app.services.kundali_snapshot_service import KundaliSnapshotService
 from app.services.chart_service import ChartService
 from app.services.dasha_service import DashaService
 from app.services.profile_service import ProfileService
@@ -76,6 +78,7 @@ def get_orchestrator(
     dasha_service: DashaService = Depends(get_dasha_service),
     transit_service: TransitService = Depends(get_transit_service),
     profile_service: ProfileService = Depends(get_profile_service),
+    snapshot_service: KundaliSnapshotService = Depends(get_kundali_snapshot_service),
     memory: ConversationMemory = Depends(get_conversation_memory),
     settings: AISettings = Depends(get_ai_settings),
 ) -> Orchestrator:
@@ -90,6 +93,7 @@ def get_orchestrator(
         dasha_service=dasha_service,
         transit_service=transit_service,
         profile_service=profile_service,
+        snapshot_service=snapshot_service,
         memory=memory,
         settings=settings,
     )

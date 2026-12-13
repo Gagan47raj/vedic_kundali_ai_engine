@@ -3,13 +3,14 @@
 from fastapi import APIRouter
 
 from app.api.v1 import (
-    auth, charts, compatibility, dasha, health, profiles, transits,cosmic
+    auth, charts, compatibility, dasha, health, profiles, transits,cosmic, kundali
 )
 from app.schemas.api import ApiRootResponse, EndpointInfo
 
 api_router = APIRouter()
 api_router.include_router(health.router, tags=["health"])
 api_router.include_router(profiles.router, tags=["profiles"])
+api_router.include_router(kundali.router,tags=["kundali"])
 api_router.include_router(charts.router, tags=["charts"])
 api_router.include_router(dasha.router, tags=["dasha"])
 api_router.include_router(transits.router, tags=["transits"])

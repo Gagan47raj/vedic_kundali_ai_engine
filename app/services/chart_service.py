@@ -75,7 +75,7 @@ from app.schemas.panchanga import (
     PanchangaResponse,
     TithiResponse,
     VaraResponse,
-    YogaResponse,
+    YogaResponse as PanchangaYogaResponse,
 )
 
 from app.domain.charts.divisional.registry import get_builder
@@ -526,7 +526,7 @@ class ChartService:
                 pada=panchanga.nakshatra.pada,
                 lord=panchanga.nakshatra.lord,
             ),
-            yoga=YogaResponse(
+            yoga=PanchangaYogaResponse(
                 yoga_number=panchanga.yoga.yoga_number,
                 yoga_name=panchanga.yoga.yoga_name,
                 fraction_elapsed=panchanga.yoga.fraction_elapsed,

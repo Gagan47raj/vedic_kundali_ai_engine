@@ -40,6 +40,7 @@ class MockLLMProvider(LLMProvider):
     def __init__(self, response_text: str = "mock answer") -> None:
         self.response_text = response_text
         self.raise_exc: BaseException | None = None
+        self.raise_after_chunks: int | None = None
         self.calls: list[dict[str, Any]] = []
 
     async def generate(
@@ -66,12 +67,12 @@ class MockLLMProvider(LLMProvider):
         )
 
     async def generate_stream(self, *, messages, temperature=None, max_tokens=None):
-        if False:  # pragma: no cover - ABC contract
-            yield ""
+        self.calls.append({"messages": messages, "stream": True})
         if self.raise_exc is not None:
             raise self.raise_exc
-        self.calls.append({"messages": messages, "stream": True})
-        yield self.response_text
+        # Split the response into word-sized deltas to exercise the loop.
+        for token in self.response_text.split():
+            yield token + " "
 
     async def health_check(self) -> bool:
         return True
