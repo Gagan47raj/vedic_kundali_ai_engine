@@ -73,7 +73,8 @@ class _PreparedTurn:
     conversation: Any  # ConversationDocument | None
     tool_calls: list[dict[str, Any]]
     profile_timezone: str
-
+    data_used: list[str]
+    sources: list[dict[str, Any]]
 
 class Orchestrator:
     def __init__(
@@ -87,6 +88,7 @@ class Orchestrator:
         profile_service: ProfileService,
         snapshot_service=None,
         memory: ConversationMemory | None = None,
+        retriever=None,
         settings: AISettings | None = None,
     ) -> None:
         self._llm = llm
@@ -97,6 +99,7 @@ class Orchestrator:
         self._profile_service = profile_service
         self._snapshot_service = snapshot_service
         self._memory = memory
+        self._retriever = retriever
         self._settings = settings or get_ai_settings()
 
     # ------------------------------------------------------------------
@@ -117,7 +120,7 @@ class Orchestrator:
             user_id=user_id,
             question=question,
             language=language,
-            conversation_id=conversation_id,
+            conversation_id=conversation_id
         )
 
         try:
@@ -142,8 +145,8 @@ class Orchestrator:
         return ChatAnswer(
             answer=llm_response.text,
             language=prepared.resolution.language,
-            data_used=prepared.context.data_used,
-            sources=[],
+            data_used=prepared.data_used,
+            sources=prepared.sources,
             tool_calls=prepared.tool_calls,
             intent=prepared.resolution.intent,
             conversation_id=prepared.conversation_id,
@@ -170,7 +173,7 @@ class Orchestrator:
             user_id=user_id,
             question=question,
             language=language,
-            conversation_id=conversation_id,
+            conversation_id=conversation_id
         )
 
         message_id = f"msg_{_random_suffix()}"
@@ -209,9 +212,10 @@ class Orchestrator:
         )
 
         done = DoneEvent(
-            data_used=prepared.context.data_used,
+            data_used=prepared.data_used,
             tool_calls=prepared.tool_calls,
             language=prepared.resolution.language,
+            sources=prepared.sources,
         )
         yield _sse(done.model_dump_json())
         yield "data: [DONE]\n\n"
@@ -328,11 +332,35 @@ class Orchestrator:
             else []
         )
 
+        retrieved: list[dict[str, Any]] = []
+
+        if self._retriever is not None:
+            try:
+                retrieved = await self._retriever.query_for_prompt(question)
+            except Exception:
+                logger.exception("Knowledge retrieval failed")
+                retrieved = []
+
+        data_used = list(context.data_used)
+        sources: list[dict[str, Any]] = []
+
+        if retrieved:
+            data_used.append("RETRIEVED_KNOWLEDGE")
+            sources = [
+                {
+                    "title": r.get("title", ""),
+                    "source": r.get("source", ""),
+                    "chapter": r.get("chapter"),
+                }
+                for r in retrieved
+            ]
+
         messages = build_messages(
             context=context,
             question=question,
             language=resolution.language,
             conversation_history=history,
+            retrieved_knowledge=retrieved,
         )
 
         # Prompt budget guard.
@@ -363,6 +391,8 @@ class Orchestrator:
             conversation=conversation,
             tool_calls=tool_calls,
             profile_timezone=profile.timezone,
+            data_used=data_used,
+            sources=sources,
         )
 
     async def _persist(
@@ -381,7 +411,7 @@ class Orchestrator:
             content=question,
             language=prepared.resolution.language,
             intent=prepared.resolution.intent,
-            data_used=prepared.context.data_used,
+            data_used=prepared.data_used,
         )
         await self._memory.append_assistant_message(
             conversation_id=prepared.conversation_id,
@@ -389,7 +419,7 @@ class Orchestrator:
             content=assistant_text,
             language=prepared.resolution.language,
             intent=prepared.resolution.intent,
-            data_used=prepared.context.data_used,
+            data_used=prepared.data_used,
         )
         if prepared.conversation is not None and not prepared.conversation.messages:
             await self._memory._repo.update_title(

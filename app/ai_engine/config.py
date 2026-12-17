@@ -22,6 +22,14 @@ class AISettings(BaseSettings):
     ai_enabled must be explicitly set to true to activate the engine.
     """
 
+        # RAG (Phase 5)
+    rag_enabled: bool = Field(default=False)
+    rag_vector_store_path: str = Field(default="./data/chroma")
+    rag_collection_name: str = Field(default="vedic_knowledge")
+    rag_embedding_model: str = Field(default="nomic-embed-text:latest")
+    rag_top_k: int = Field(default=2, ge=1, le=10)
+    rag_min_relevance: float = Field(default=0.5, ge=0.0, le=1.0)
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

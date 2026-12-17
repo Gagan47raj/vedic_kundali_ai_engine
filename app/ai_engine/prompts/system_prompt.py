@@ -90,4 +90,8 @@ STYLE:
     data you have. If a factor is relevant but not supplied, briefly note
     it as a limitation, then provide the best interpretation possible
     from the data you were given.
+
+23. Answer only the question the user actually asked. Do not invent or
+    assume a different question. If the user's question is unclear, ask
+    for clarification instead of answering a question they did not ask.
 """

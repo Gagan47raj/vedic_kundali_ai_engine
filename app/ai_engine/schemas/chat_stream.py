@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class StartEvent(BaseModel):
@@ -43,3 +43,4 @@ class DoneEvent(BaseModel):
     data_used: list[str]
     tool_calls: list[dict]
     language: str
+    sources: list[dict] = Field(default_factory=list)

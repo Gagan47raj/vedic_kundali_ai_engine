@@ -27,6 +27,7 @@ from app.services.chart_service import ChartService
 from app.services.dasha_service import DashaService
 from app.services.profile_service import ProfileService
 from app.services.transit_service import TransitService
+from app.ai_engine.retrieval.retriever import Retriever
 
 from app.ai_engine.memory.conversation_memory import ConversationMemory
 from app.ai_engine.memory.conversation_repository import ConversationRepository
@@ -70,6 +71,19 @@ def get_llm_provider_dep(
         )
     return get_llm_provider(settings)
 
+def get_retriever(settings: AISettings = Depends(get_ai_settings)) -> Retriever | None:
+    if not settings.rag_enabled:
+        return None
+    try:
+        return Retriever(settings=settings)
+    except Exception:
+        # Vector store unreachable or misconfigured; RAG is best-effort.
+        import logging
+        logging.getLogger(__name__).warning(
+            "RAG retriever unavailable; continuing without retrieval"
+        )
+        return None
+
 
 def get_orchestrator(
     *,
@@ -80,6 +94,7 @@ def get_orchestrator(
     profile_service: ProfileService = Depends(get_profile_service),
     snapshot_service: KundaliSnapshotService = Depends(get_kundali_snapshot_service),
     memory: ConversationMemory = Depends(get_conversation_memory),
+    retriever: Retriever | None = Depends(get_retriever),
     settings: AISettings = Depends(get_ai_settings),
 ) -> Orchestrator:
     """Assemble a fresh Orchestrator per request.
@@ -95,5 +110,6 @@ def get_orchestrator(
         profile_service=profile_service,
         snapshot_service=snapshot_service,
         memory=memory,
+        retriever=retriever,
         settings=settings,
     )

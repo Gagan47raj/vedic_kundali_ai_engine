@@ -8,6 +8,7 @@ addopts = "-m 'not integration'"
 filterwarnings = [
     "error",
     "ignore::DeprecationWarning:pymongo.*",
+    "ignore:.*opentelemetry._logs module is deprecated.*:DeprecationWarning",
 ]
 markers = [
     "integration: marks tests that require external services (MongoDB)",
