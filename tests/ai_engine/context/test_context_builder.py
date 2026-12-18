@@ -154,3 +154,71 @@ def test_build_includes_shadbala_in_data_used(sample_d1):
     assert ctx.planetary_analysis.shadbala is not None
     assert "SUN" in ctx.planetary_analysis.shadbala.planets
     assert ctx.planetary_analysis.shadbala.planets["SUN"]["total_rupas"] == 21.0
+
+def test_build_includes_yogas_in_extras(sample_d1):
+    from app.schemas.yogas import YogasResponse, YogaResponse
+    yogas = YogasResponse(
+        profile_id="prof_test",
+        total=1,
+        yogas=[
+            YogaResponse(
+                name="Raja Yoga", category="raja",
+                planets=["JUPITER", "SUN"], strength="strong",
+                description="Guru-Chandra yoga.",
+            ),
+        ],
+    )
+    ctx = ContextBuilder().build(
+        profile_timezone="Asia/Kolkata", d1=sample_d1, yogas=yogas
+    )
+    assert "YOGAS" in ctx.data_used
+    assert "yogas" in ctx.extras
+    assert ctx.extras["yogas"]["total"] == 1
+    assert ctx.extras["yogas"]["items"][0]["name"] == "Raja Yoga"
+
+
+def test_build_includes_doshas_in_extras(sample_d1):
+    from app.schemas.doshas import DoshasResponse, DoshaResponse
+    doshas = DoshasResponse(
+        profile_id="prof_test",
+        total=1,
+        doshas=[
+            DoshaResponse(
+                name="Manglik", severity="mild",
+                planets=["MARS"], houses=[1, 4, 7, 8],
+                description="Manglik dosha.",
+            ),
+        ],
+    )
+    ctx = ContextBuilder().build(
+        profile_timezone="Asia/Kolkata", d1=sample_d1, doshas=doshas
+    )
+    assert "DOSHAS" in ctx.data_used
+    assert ctx.extras["doshas"]["total"] == 1
+
+
+def test_build_includes_panchanga_in_extras(sample_d1):
+    from app.schemas.panchanga import (
+        PanchangaResponse, TithiResponse, NakshatraResponse,
+        YogaResponse as PanchangaYogaResponse, KaranaResponse, VaraResponse,
+    )
+    panchanga = PanchangaResponse(
+        profile_id="prof_test",
+        datetime="2026-12-12T09:00:00+00:00",
+        tithi=TithiResponse(tithi_number=5, tithi_name="Panchami",
+                            paksha="Shukla", fraction_elapsed=0.5),
+        nakshatra=NakshatraResponse(nakshatra_index=3, nakshatra_name="Rohini",
+                                    pada=2, lord="Moon"),
+        yoga=PanchangaYogaResponse(yoga_number=10, yoga_name="Sukarma",
+                                    fraction_elapsed=0.3),
+        karana=KaranaResponse(karana_number=1, karana_name="Bava",
+                              is_movable=True),
+        vara=VaraResponse(vara_number=3, vara_name="Wednesday",
+                          ruling_planet="Mercury"),
+    )
+    ctx = ContextBuilder().build(
+        profile_timezone="Asia/Kolkata", d1=sample_d1, panchanga=panchanga
+    )
+    assert "PANCHANGA" in ctx.data_used
+    assert ctx.extras["panchanga"]["tithi"] == "Panchami"
+    assert ctx.extras["panchanga"]["nakshatra"] == "Rohini"

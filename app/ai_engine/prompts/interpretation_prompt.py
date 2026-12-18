@@ -20,6 +20,55 @@ from typing import Any
 from app.ai_engine.context.context_models import ChartContext
 from app.ai_engine.llm.base import Message
 
+_INTENT_FOCUS: dict[str, str] = {
+    "marriage_analysis": (
+        "Focus on marriage-related chart factors: the 7th house and its "
+        "lord, relevant planetary influences, Venus and Jupiter, and "
+        "Navamsa (D9) or Dasha information when available. Explain "
+        "supporting and conflicting indicators. Do not assume that "
+        "missing divisional-chart or planetary data exists."
+    ),
+    "career_analysis": (
+        "Focus on career-related factors: the 10th house and its lord, "
+        "the 6th and 11th houses where relevant, planetary influences, "
+        "and D10, Dasha or transit information when available. Relate "
+        "the interpretation to the user's actual question."
+    ),
+    "planet_analysis": (
+        "Focus on the planet being asked about. Examine its sign, house, "
+        "house lordship, dignity, conjunctions, aspects, combustion, "
+        "avastha and strength where available. Explain how these factors "
+        "work together rather than interpreting one factor in isolation."
+    ),
+    "dasha_analysis": (
+        "Focus on the applicable Mahadasha, Antardasha and other supplied "
+        "Dasha levels. Relate their lords to their natal placements and "
+        "relevant houses. Use only supplied Dasha dates and distinguish "
+        "calculated periods from traditional interpretations."
+    ),
+    "yearly_forecast": (
+        "Focus on the requested forecast period using available Dasha "
+        "and transit information. Relate relevant transits to the natal "
+        "chart. Do not invent future planetary positions, dates or events."
+    ),
+    "yoga_analysis": (
+        "Focus on the yoga combinations relevant to the question. Use "
+        "calculated yoga information when available and explain the "
+        "planetary and house factors supporting the combination. Do not "
+        "claim a yoga exists unless the supplied data supports it."
+    ),
+    "transit_analysis": (
+        "Focus on the supplied current or requested-period transits and "
+        "their relationship with the natal chart. Explain relevant "
+        "transiting planets, houses and aspects where available. Do not "
+        "invent transit positions or dates."
+    ),
+    "general_question": (
+        "Answer the user's specific question using only relevant "
+        "calculated chart information and applicable reference knowledge. "
+        "Avoid introducing unrelated chart topics."
+    ),
+}
 
 def build_messages(
     *,
@@ -28,6 +77,7 @@ def build_messages(
     language: str,
     retrieved_knowledge: list[dict[str, Any]] | None = None,
     conversation_history: list[dict] | None = None,
+    intent: str | None = None,
 ) -> list[Message]:
     """Return the messages list to send to the LLM.
 
@@ -71,7 +121,19 @@ def build_messages(
     if knowledge_block is not None:
         sections.append(
             "REFERENCE KNOWLEDGE (general interpretation only, "
-            "not user-specific facts):\n" + knowledge_block
+            "not user-specific facts). "
+            "You MUST cite the source when drawing on this content — "
+            "name the title explicitly (e.g., 'According to Brihat "
+            "Parashara Hora Shastra...'). Do not present retrieved "
+            "content as if you recalled it from your own knowledge:\n"
+            + knowledge_block
+        )
+
+    intent_focus = _INTENT_FOCUS.get(intent or "")
+
+    if intent_focus:
+        sections.append(
+            f"INTENT-SPECIFIC FOCUS ({intent}):\n{intent_focus}"
         )
 
     sections.append("USER QUESTION:\n" + question.strip())

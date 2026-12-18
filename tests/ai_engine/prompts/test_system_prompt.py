@@ -98,3 +98,41 @@ def test_does_not_contain_deterministic_phrases():
         assert phrase not in lower, (
             f"System prompt contains forbidden deterministic phrase: {phrase!r}"
         )
+
+def test_forbids_inventing_prior_questions():
+    lower = SYSTEM_PROMPT.lower()
+    assert "invent" in lower
+    assert "prior question" in lower
+
+def test_requires_source_citation():
+    lower = SYSTEM_PROMPT.lower()
+    assert "cite" in lower or "name the source" in lower
+    assert "according to" in lower
+
+def test_forbids_volunteering_adjacent_topics():
+    lower = SYSTEM_PROMPT.lower()
+    assert "only what" in lower
+    assert "volunteer" in lower or "do not ask" in lower
+
+def test_forbids_inventing_prior_questions():
+    """Rule 21: the model must answer only the question asked."""
+    lower = SYSTEM_PROMPT.lower()
+    assert "answer only the question" in lower
+    assert "invent" in lower
+    assert "do not invent" in lower or "do not invent," in lower
+
+
+def test_requires_source_citation_for_retrieved_knowledge():
+    """Rule 22: retrieved content must be credited, not passed off as recall."""
+    lower = SYSTEM_PROMPT.lower()
+    assert "name the source" in lower
+    assert "according to" in lower
+    assert "retrieved reference knowledge" in lower
+
+
+def test_forbids_volunteering_adjacent_topics():
+    """Rule 23: no unsolicited follow-ups or adjacent topics."""
+    lower = SYSTEM_PROMPT.lower()
+    assert "do not volunteer" in lower
+    assert "follow-up offers" in lower or "follow-up" in lower
+    assert "answer what was asked" in lower

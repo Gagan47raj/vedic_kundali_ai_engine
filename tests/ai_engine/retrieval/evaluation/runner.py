@@ -105,10 +105,12 @@ async def evaluate_question(
     retriever: Retriever, item: EvalQuestion
 ) -> QuestionResult:
     start = time.perf_counter()
-    chunks = await retriever.query(item.question)
+    # Use query_for_prompt (not query) so that query rewriting is
+    # applied — that is the production path.
+    chunks = await retriever.query_for_prompt(item.question)
     latency_ms = (time.perf_counter() - start) * 1000.0
 
-    combined = " ".join(c.text for c in chunks)
+    combined = " ".join(c["content"] for c in chunks)
     matched = [
         kw for kw in item.expected_keywords if _keyword_found(kw, combined)
     ]
@@ -122,7 +124,7 @@ async def evaluate_question(
         matched_keywords=matched,
         keyword_coverage=coverage,
         latency_ms=latency_ms,
-        chunk_titles=[c.title for c in chunks],
+        chunk_titles=[c["title"] for c in chunks],
     )
 
 

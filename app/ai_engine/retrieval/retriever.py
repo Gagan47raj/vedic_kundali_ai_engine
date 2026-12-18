@@ -66,8 +66,12 @@ class Retriever:
         Returns [] if RAG is disabled, the store is empty, or the query
         fails. Never raises — retrieval is a best-effort enhancement.
         """
+
+        from app.ai_engine.retrieval.query_rewriter import rewrite_query
+
         try:
-            chunks = await self.query(question)
+            expanded = rewrite_query(question)
+            chunks = await self.query(expanded)
         except Exception as exc:  # noqa: BLE001
             import logging
             logging.getLogger(__name__).warning(

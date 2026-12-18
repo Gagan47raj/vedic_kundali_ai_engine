@@ -56,3 +56,37 @@ async def test_retriever_filters_by_relevance():
     )
     chunks = await r.query("q")
     assert [c.text for c in chunks] == ["high"]
+
+@pytest.mark.asyncio
+async def test_query_for_prompt_uses_rewritten_query():
+    """The retriever applies query rewriting before embedding."""
+    captured: list[str] = []
+
+    class _RecordingEmbedder:
+        async def embed(self, text: str) -> list[float]:
+            captured.append(text)
+            return [1.0, 0.0, 0.0]
+
+    class _NonEmptyStore:
+        def count(self) -> int:
+            return 1
+
+        def query(self, *, embedding, top_k, where=None):
+            return {
+                "documents": [["irrelevant"]],
+                "metadatas": [[{"title": "t", "source": "s"}]],
+                "distances": [[0.9]],  # above threshold; filtered out
+            }
+
+    settings = AISettings(rag_enabled=True, rag_top_k=2, rag_min_relevance=0.5)
+    retriever = Retriever(
+        embedder=_RecordingEmbedder(),
+        store=_NonEmptyStore(),
+        settings=settings,
+    )
+
+    await retriever.query_for_prompt("How will my career develop?")
+
+    assert len(captured) == 1
+    assert "Karma" in captured[0]
+    assert "10th house" in captured[0]

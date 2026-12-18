@@ -294,19 +294,31 @@ class Orchestrator:
                 profile_id=profile_id, user_id=user_id
             )
 
-        if snapshot is not None:
-            results["get_birth_chart"] = snapshot.d1
-            results["get_shadbala"] = snapshot.shadbala
-            results["get_avastha"] = snapshot.avastha
-            active = snapshot.active_dasha(now)
-            if active is not None:
-                results["get_active_dasha"] = active
+            if snapshot is not None:
+                results["get_birth_chart"] = snapshot.d1
+                results["get_shadbala"] = snapshot.shadbala
+                results["get_avastha"] = snapshot.avastha
+                results["get_yogas"] = snapshot.yogas
+                results["get_doshas"] = snapshot.doshas
+                results["get_panchanga"] = snapshot.panchanga
+                # Snapshot already has D9 and D10 divisional charts.
+                for ct, dc in snapshot.divisional.items():
+                    results[f"get_divisional_chart_{ct}"] = dc
+                active = snapshot.active_dasha(now)
+                if active is not None:
+                    results["get_active_dasha"] = active
 
         # Tools whose data we already have from the snapshot are skipped;
         # the others are dispatched through the registry as before.
         snapshot_supplied = set(results.keys())
         for item in plan:
             if item.tool_name in snapshot_supplied:
+                continue
+            # The snapshot has D9 and D10 already; skip the tool call.
+            if item.tool_name == "get_divisional_chart" and any(
+                k.startswith("get_divisional_chart_")
+                for k in snapshot_supplied
+            ):
                 continue
             kwargs = item.args_builder(plan_ctx)
             results[item.tool_name] = await self._dispatch(
@@ -323,6 +335,15 @@ class Orchestrator:
             avastha=results.get("get_avastha"),
             vimsopaka_bala=results.get("get_vimsopaka_bala"),
             bhavabala=results.get("get_bhavabala"),
+            yogas=results.get("get_yogas"),
+            doshas=results.get("get_doshas"),
+            divisional={
+                k: v for k, v in (
+                    ("D9", results.get("get_divisional_chart_D9")),
+                    ("D10", results.get("get_divisional_chart_D10")),
+                ) if v is not None
+            },
+            panchanga=results.get("get_panchanga"),
         )
 
         # Conversation history for the prompt.
@@ -361,6 +382,7 @@ class Orchestrator:
             language=resolution.language,
             conversation_history=history,
             retrieved_knowledge=retrieved,
+            intent=resolution.intent,
         )
 
         # Prompt budget guard.

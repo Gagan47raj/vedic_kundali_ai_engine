@@ -357,36 +357,48 @@ async def test_orchestrator_uses_snapshot_when_provided(
     )
 
     class _FakeSnapshot:
-        def __init__(self):
-            self.d1 = make_sample_d1()
-            self.shadbala = ShadbalaResponse(
-                profile_id="prof_owned",
-                planets={
-                    "SUN": ShadbalaPlanetResponse(
-                        sthana_bala=1.0, dig_bala=2.0, kala_bala=3.0,
-                        cheshta_bala=4.0, naisargika_bala=5.0,
-                        drik_bala=6.0, total_rupas=21.0,
-                    )
-                },
-            )
-            self.avastha = AvasthaResponse(
-                profile_id="prof_owned",
-                planets={
-                    "SUN": AvasthaPlanetResponse(
-                        baladi=BaladiAvasthaResponse(
-                            avastha="bala", degree_in_sign=1.0,
-                            is_odd_sign=True,
-                        ),
-                        deepthadi=DeepthadiAvasthaResponse(
-                            avastha="mrita", dignity_primary="neutral",
-                        ),
-                    )
-                },
-            )
-            self._active = make_sample_active_dasha()
+            def __init__(self):
+                from app.schemas.yogas import YogasResponse
+                from app.schemas.doshas import DoshasResponse
 
-        def active_dasha(self, at):
-            return self._active
+                self.d1 = make_sample_d1()
+                self.shadbala = ShadbalaResponse(
+                    profile_id="prof_owned",
+                    planets={
+                        "SUN": ShadbalaPlanetResponse(
+                            sthana_bala=1.0, dig_bala=2.0, kala_bala=3.0,
+                            cheshta_bala=4.0, naisargika_bala=5.0,
+                            drik_bala=6.0, total_rupas=21.0,
+                        )
+                    },
+                )
+                self.avastha = AvasthaResponse(
+                    profile_id="prof_owned",
+                    planets={
+                        "SUN": AvasthaPlanetResponse(
+                            baladi=BaladiAvasthaResponse(
+                                avastha="bala", degree_in_sign=1.0,
+                                is_odd_sign=True,
+                            ),
+                            deepthadi=DeepthadiAvasthaResponse(
+                                avastha="mrita", dignity_primary="neutral",
+                            ),
+                        )
+                    },
+                )
+                # New in Phase 6c — the orchestrator now reads these.
+                self.yogas = YogasResponse(
+                    profile_id="prof_owned", total=0, yogas=[]
+                )
+                self.doshas = DoshasResponse(
+                    profile_id="prof_owned", total=0, doshas=[]
+                )
+                self.panchanga = None
+                self.divisional: dict = {}
+                self._active = make_sample_active_dasha()
+
+            def active_dasha(self, at):
+                return self._active
 
     class _FakeSnapshotService:
         def __init__(self):
@@ -446,3 +458,49 @@ async def test_orchestrator_without_snapshot_falls_back_to_tools(
     tool_names = [tc["tool"] for tc in result.tool_calls]
     assert "get_birth_chart" in tool_names
     assert "get_active_dasha" in tool_names
+
+@pytest.mark.asyncio
+async def test_orchestrator_passes_extras_to_builder(
+    llm, chart_service, dasha_service, transit_service, profile_service
+):
+    """The orchestrator passes yogas/doshas/divisional to the builder."""
+    from app.ai_engine.context.context_builder import ContextBuilder
+    from app.ai_engine.orchestration.orchestrator import Orchestrator
+    from tests.ai_engine.context._fixtures import make_sample_d1
+
+    class _FakeSnapshot:
+        def __init__(self):
+            from app.schemas.yogas import YogasResponse
+            from app.schemas.doshas import DoshasResponse
+            self.d1 = make_sample_d1()
+            self.shadbala = None  # not needed for this test
+            self.avastha = None
+            self.yogas = YogasResponse(profile_id="prof_owned", total=0, yogas=[])
+            self.doshas = DoshasResponse(profile_id="prof_owned", total=0, doshas=[])
+            self.panchanga = None
+            self.divisional = {}
+
+        def active_dasha(self, at):
+            return None
+
+    class _FakeSnapshotService:
+        async def get_or_build(self, *, profile_id, user_id):
+            return _FakeSnapshot()
+
+    llm.response_text = "ok"
+    orch = Orchestrator(
+        llm=llm,
+        context_builder=ContextBuilder(),
+        chart_service=chart_service,
+        dasha_service=dasha_service,
+        transit_service=transit_service,
+        profile_service=profile_service,
+        snapshot_service=_FakeSnapshotService(),
+    )
+    result = await orch.answer(
+        profile_id=OWNED_PROFILE,
+        user_id=AUTH_USER,
+        question="Do I have Raj Yoga?",
+    )
+    assert "YOGAS" in result.data_used
+    assert "DOSHAS" in result.data_used
