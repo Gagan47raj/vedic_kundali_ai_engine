@@ -121,12 +121,13 @@ def build_messages(
     if knowledge_block is not None:
         sections.append(
             "REFERENCE KNOWLEDGE (general interpretation only, "
-            "not user-specific facts). "
-            "You MUST cite the source when drawing on this content — "
-            "name the title explicitly (e.g., 'According to Brihat "
-            "Parashara Hora Shastra...'). Do not present retrieved "
-            "content as if you recalled it from your own knowledge:\n"
-            + knowledge_block
+            "not user-specific facts).\n\n"
+            "MANDATORY CITATION: This section is present, so you MUST "
+            "cite the source. Begin your answer with "
+            "'According to <source title>...' and cite the source title "
+            "whenever you draw on this content. Answers that do not "
+            "cite the provided reference knowledge are non-compliant.\n\n"
+            "Reference content:\n" + knowledge_block
         )
 
     intent_focus = _INTENT_FOCUS.get(intent or "")
