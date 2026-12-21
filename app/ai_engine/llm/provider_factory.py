@@ -6,7 +6,7 @@ from app.ai_engine.config import AISettings, get_ai_settings
 from app.ai_engine.exceptions import AIEngineError
 from app.ai_engine.llm.base import LLMProvider
 from app.ai_engine.llm.ollama_provider import OllamaProvider
-
+from app.ai_engine.llm.gemini_provider import GeminiProvider
 
 def get_llm_provider(settings: AISettings | None = None) -> LLMProvider:
     """Return the configured LLM provider.
@@ -24,9 +24,19 @@ def get_llm_provider(settings: AISettings | None = None) -> LLMProvider:
             "AI engine is disabled (AI_ENABLED=false)."
         )
 
+    
+
     provider = settings.ai_llm_provider.lower()
     if provider == "ollama":
         return OllamaProvider(settings)
+
+    if provider == "gemini":
+        if not settings.gemini_api_key:
+            raise AIEngineError(
+                "Gemini provider requires GEMINI_API_KEY. "
+                "Set it in .env or switch AI_LLM_PROVIDER=ollama."
+            )
+        return GeminiProvider(settings)
 
     raise AIEngineError(
         f"Unsupported LLM provider: {settings.ai_llm_provider!r}. "

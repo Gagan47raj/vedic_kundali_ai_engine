@@ -6,6 +6,7 @@ import uuid
 from app.core.access_log import AccessLogMiddleware
 
 from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from app.ai_engine.api.chat import router as ai_chat_router
 from app.ai_engine.api.conversations import router as ai_conversations_router
@@ -37,6 +38,13 @@ class RequestIdMiddleware(BaseHTTPMiddleware):
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     configure_logging()
     settings = get_settings()
+    if (
+        settings.environment == "production"
+        and settings.jwt_secret_key == "dev-secret-change-in-production"
+    ):
+        raise RuntimeError(
+            "JWT_SECRET_KEY must be set to a strong secret in production."
+        )
     configure_ephemeris_path(settings.ephemeris_path)
     initialize_transit_cache(max_size=1000)
     await connect_to_mongo(settings)
@@ -118,6 +126,16 @@ app = FastAPI(
 
 app.add_middleware(AccessLogMiddleware)
 app.add_middleware(RequestIdMiddleware)
+# Added last => outermost, so CORS headers are present on every response,
+# including errors. Needed for the React app on another origin.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=get_settings().cors_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["X-Request-ID"],
+)
 register_exception_handlers(app)
 
 app.include_router(api_router, prefix="/api/v1")
@@ -125,7 +143,7 @@ app.include_router(api_router, prefix="/api/v1")
 
 app.include_router(root_router, prefix="/api/v1")
 app.include_router(ai_chat_router, prefix="/api/v1", tags=["ai"])
-app.include_router(ai_conversations_router, prefix="/api/v1", tags=["ai"])   # ← add
+app.include_router(ai_conversations_router, prefix="/api/v1", tags=["ai"])
 
 
 

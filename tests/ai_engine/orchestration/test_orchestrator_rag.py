@@ -55,13 +55,17 @@ async def test_orchestrator_includes_retrieved_chunks_in_prompt(
 ):
     retriever = _FakeRetriever([
         {
+            "id": 1,
             "title": "BPHS Vol I",
             "content": "Saturn in the 10th house gives authority.",
             "source": "bphs",
-            "chapter": "Judgement of Houses",
+            "chapter": "21",
+            "chapter_title": "Effects Of The 10th House",
+            "sloka": "5",
+            "page": 178,
         }
     ])
-    llm.response_text = "Saturn in the 10th gives authority."
+    llm.response_text = "Saturn in the 10th gives authority [1]."
     orch = _build(llm, chart_service, dasha_service, transit_service, profile_service, retriever)
 
     result = await orch.answer(
@@ -71,9 +75,18 @@ async def test_orchestrator_includes_retrieved_chunks_in_prompt(
     assert retriever.calls == 1
     assert "RETRIEVED_KNOWLEDGE" in result.data_used
     assert result.sources[0]["title"] == "BPHS Vol I"
+    assert result.sources[0]["id"] == 1
+    assert result.sources[0]["cited"] is True
+    assert result.sources[0]["label"] == (
+        "BPHS Vol I, Ch. 21 (Effects Of The 10th House), sloka 5, p. 178"
+    )
+    assert result.message_id.startswith("msg_")
     user_prompt = llm.calls[0]["messages"][-1]["content"]
     assert "Saturn in the 10th house gives authority" in user_prompt
-    assert "REFERENCE KNOWLEDGE" in user_prompt
+    assert "REFERENCE PASSAGES" in user_prompt
+    assert "[1] BPHS Vol I" in user_prompt
+    assert "Ch. 21" not in user_prompt
+    assert "sloka 5" not in user_prompt
 
 
 @pytest.mark.asyncio

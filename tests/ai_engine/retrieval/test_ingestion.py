@@ -52,3 +52,30 @@ async def test_ingest_is_idempotent(tmp_path):
     )
     # Second ingestion replaces; count stays the same.
     assert store.count() == 1
+
+@pytest.mark.asyncio
+async def test_failed_embedding_keeps_existing_chunks(tmp_path):
+    """Ollama failing mid-ingest must not wipe the existing corpus."""
+    store = ChromaVectorStore(
+        AISettings(
+            rag_vector_store_path=str(tmp_path / "chroma"),
+            rag_collection_name="test3",
+        )
+    )
+    file = tmp_path / "doc.txt"
+    file.write_text("Paragraph.")
+    await ingest_file(
+        path=file, source="s", title="T",
+        embedder=_FakeEmbedder(), store=store,
+    )
+    assert store.count() == 1
+
+    class _Broken:
+        async def embed_batch(self, texts):
+            raise RuntimeError("ollama down")
+
+    with pytest.raises(RuntimeError):
+        await ingest_file(
+            path=file, source="s", title="T", embedder=_Broken(), store=store,
+        )
+    assert store.count() == 1

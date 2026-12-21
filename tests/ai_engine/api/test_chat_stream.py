@@ -91,3 +91,30 @@ async def test_stream_message_too_long_rejected(client, owned_profile_id):
     )
     # Schema-level max_length rejects at 422 before the endpoint runs.
     assert response.status_code == 422
+
+@pytest.mark.asyncio
+async def test_stream_unknown_profile_is_a_real_404_not_a_broken_stream(client):
+    """Preparation runs before streaming starts, so errors are normal JSON."""
+    response = await client.post(
+        "/api/v1/ai/chat/stream",
+        json={"profile_id": "prof_does_not_exist", "message": "hello"},
+    )
+    assert response.status_code == 404
+    assert "text/event-stream" not in response.headers["content-type"]
+    assert response.json()["error"]["code"] == "UNAUTHORIZED_PROFILE"
+
+
+@pytest.mark.asyncio
+async def test_chat_rate_limit_returns_429(client, owned_profile_id, monkeypatch):
+    from app.core import rate_limit
+
+    monkeypatch.setattr(
+        rate_limit, "get_settings",
+        lambda: type("S", (), {"ai_rate_limit_per_minute": 2})(),
+    )
+    body = {"profile_id": owned_profile_id, "message": "Tell me about my chart"}
+    codes = [
+        (await client.post("/api/v1/ai/chat", json=body)).status_code
+        for _ in range(3)
+    ]
+    assert codes == [200, 200, 429]

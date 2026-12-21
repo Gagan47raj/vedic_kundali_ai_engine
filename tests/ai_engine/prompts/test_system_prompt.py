@@ -106,8 +106,10 @@ def test_forbids_inventing_prior_questions():
 
 def test_requires_source_citation():
     lower = SYSTEM_PROMPT.lower()
-    assert "cite" in lower or "name the source" in lower
-    assert "according to" in lower
+    assert "cite" in lower
+    # Citations are numbered markers like [1], not a fixed opening phrase.
+    assert "[1]" in SYSTEM_PROMPT
+    assert "never invent a marker" in lower
 
 def test_forbids_volunteering_adjacent_topics():
     lower = SYSTEM_PROMPT.lower()
@@ -123,11 +125,12 @@ def test_forbids_inventing_prior_questions():
 
 
 def test_requires_source_citation_for_retrieved_knowledge():
-    """Rule 22: retrieved content must be credited, not passed off as recall."""
-    lower = SYSTEM_PROMPT.lower()
-    assert "name the source" in lower
-    assert "according to" in lower
-    assert "retrieved reference knowledge" in lower
+    """Rule 24: retrieved content is credited by marker, not passed off as recall."""
+    lower = " ".join(SYSTEM_PROMPT.lower().split())
+    assert "numbered reference passage" in lower
+    assert "[1]" in SYSTEM_PROMPT
+    assert "your own general knowledge" in lower
+    assert "to a passage" in lower
 
 
 def test_forbids_volunteering_adjacent_topics():

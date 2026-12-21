@@ -87,6 +87,7 @@ async def get_conversation(
                 language=m.language,
                 intent=m.intent,
                 data_used=m.data_used,
+                sources=m.sources,
                 created_at=m.created_at,
             )
             for m in doc.messages
@@ -99,6 +100,7 @@ async def get_conversation(
 @router.delete(
     "/ai/conversations/{conversation_id}",
     status_code=status.HTTP_204_NO_CONTENT,
+    response_model=None,
     summary="Delete a conversation.",
     responses={
         404: {"description": "Conversation not found or not owned."},

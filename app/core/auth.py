@@ -28,7 +28,7 @@ async def get_authenticated_user(
 
     Priority:
     1. Authorization: Bearer <token> (JWT validation)
-    2. X-User-ID header (development fallback, disabled in production)
+    2. X-User-ID header (only when ALLOW_DEV_AUTH=true and not production)
     """
     settings = get_settings()
 
@@ -56,19 +56,26 @@ async def get_authenticated_user(
             )
 
     # Development fallback: X-User-ID header
-    if x_user_id and settings.environment != "production":
+    is_production = settings.environment.strip().lower() in {
+        "production",
+        "prod",
+    }
+    dev_auth_allowed = (
+        settings.allow_dev_auth is True
+        and not is_production
+    )   
+    if x_user_id and dev_auth_allowed:
         return AuthenticatedUser(
-            user_id=x_user_id,
-            email=None,
-            is_authenticated=True,
-        )
+        user_id=x_user_id,
+        email=None,
+        is_authenticated=True,
+    )
 
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail=(
             "Authentication required. Provide either an "
-            "Authorization: Bearer <token> header or an X-User-ID header "
-            "(development only)."
+            "Authorization: Bearer <token> header."
         ),
         headers={"WWW-Authenticate": "Bearer"},
     )

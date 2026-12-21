@@ -79,15 +79,20 @@ class ConversationMemory:
         language: str,
         intent: str | None,
         data_used: list[str] | None = None,
+        sources: list[dict] | None = None,
+        message_id: str | None = None,
     ) -> ConversationDocument | None:
         msg = MessageDocument(
-            message_id=self._repo.generate_message_id(),
+            # Reuse the id already shown to the client so GET /conversations
+            # returns the same message_id the chat response carried.
+            message_id=message_id or self._repo.generate_message_id(),
             role="assistant",
             content=content,
             language=language,
             created_at=datetime.now(timezone.utc),
             intent=intent,
             data_used=list(data_used or []),
+            sources=list(sources or []),
         )
         return await self._repo.append_message(
             conversation_id=conversation_id, user_id=user_id, message=msg

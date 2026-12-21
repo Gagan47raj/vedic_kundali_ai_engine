@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator
 
+from app.ai_engine import llm
 from app.ai_engine.config import AISettings, get_ai_settings
 from app.ai_engine.context.context_builder import ContextBuilder
 from app.ai_engine.context.context_models import ChartContext
@@ -36,9 +37,11 @@ from app.ai_engine.orchestration.workflow_router import (
     plan_tools,
 )
 from app.ai_engine.prompts.interpretation_prompt import build_messages
+from app.ai_engine.retrieval.citations import build_sources
 from app.ai_engine.schemas.chat_stream import (
     DeltaEvent,
     DoneEvent,
+    ErrorEvent,
     StartEvent,
 )
 from app.ai_engine.tools.tool_registry import ToolRegistry
@@ -60,6 +63,7 @@ class ChatAnswer:
     intent: str
     conversation_id: str | None
     generated_at: datetime
+    message_id: str = ""
 
 
 @dataclass
@@ -74,7 +78,12 @@ class _PreparedTurn:
     tool_calls: list[dict[str, Any]]
     profile_timezone: str
     data_used: list[str]
-    sources: list[dict[str, Any]]
+    # Retrieved passages WITH ids; `sources` for the client is derived from
+    # these after generation, keeping only the passages the answer cites.
+    passages: list[dict[str, Any]]
+    message_id: str
+    created_conversation: bool = False
+
 
 class Orchestrator:
     def __init__(
@@ -115,6 +124,8 @@ class Orchestrator:
         language: str = "auto",
         conversation_id: str | None = None,
     ) -> ChatAnswer:
+        active_llm = llm or self._llm
+        
         prepared = await self._prepare(
             profile_id=profile_id,
             user_id=user_id,
@@ -128,29 +139,57 @@ class Orchestrator:
                 messages=prepared.messages,
             )
         except AIEngineError:
+            await self._discard_new_conversation(prepared, user_id)
             raise
         except Exception as exc:
+            await self._discard_new_conversation(prepared, user_id)
             logger.exception("Unexpected LLM generation failure")
             raise LLMUnavailableError(
                 f"LLM call failed unexpectedly: {exc}"
             ) from exc
 
+        sources = build_sources(prepared.passages, llm_response.text)
         await self._persist(
             prepared=prepared,
             user_id=user_id,
             question=question,
             assistant_text=llm_response.text,
+            sources=sources,
         )
 
         return ChatAnswer(
             answer=llm_response.text,
             language=prepared.resolution.language,
             data_used=prepared.data_used,
-            sources=prepared.sources,
+            sources=sources,
             tool_calls=prepared.tool_calls,
             intent=prepared.resolution.intent,
             conversation_id=prepared.conversation_id,
             generated_at=datetime.now(timezone.utc),
+            message_id=prepared.message_id,
+        )
+
+    async def prepare_turn(
+        self,
+        *,
+        profile_id: str,
+        user_id: str,
+        question: str,
+        language: str = "auto",
+        conversation_id: str | None = None,
+    ) -> _PreparedTurn:
+        """Do everything that can fail BEFORE the first streamed byte.
+
+        The endpoint awaits this first, so a missing profile (404), a bad
+        question (4xx) or an oversized prompt return a proper JSON error
+        with the right HTTP status instead of a broken event stream.
+        """
+        return await self._prepare(
+            profile_id=profile_id,
+            user_id=user_id,
+            question=question,
+            language=language,
+            conversation_id=conversation_id,
         )
 
     async def answer_stream(
@@ -162,25 +201,41 @@ class Orchestrator:
         language: str = "auto",
         conversation_id: str | None = None,
     ) -> AsyncIterator[str]:
-        """Yield Server-Sent Events for one chat turn.
+        """Convenience wrapper: prepare, then stream. Used by tests/scripts.
 
-        The stream is a sequence of `data: {json}\\n\\n` lines followed by
-        a terminal `data: [DONE]\\n\\n`. The caller (the endpoint) wraps
-        this in StreamingResponse with media_type=text/event-stream.
+        The HTTP endpoint calls prepare_turn() itself and then
+        stream_prepared(), so preparation errors are real HTTP errors.
         """
-        prepared = await self._prepare(
+        active_llm = llm or self._llm
+
+        prepared = await self.prepare_turn(
             profile_id=profile_id,
             user_id=user_id,
             question=question,
             language=language,
-            conversation_id=conversation_id
+            conversation_id=conversation_id,
         )
+        async for chunk in self.stream_prepared(
+            prepared, user_id=user_id, question=question
+        ):
+            yield chunk
 
-        message_id = f"msg_{_random_suffix()}"
+    async def stream_prepared(
+        self,
+        prepared: _PreparedTurn,
+        *,
+        user_id: str,
+        question: str,
+    ) -> AsyncIterator[str]:
+        """Yield Server-Sent Events for one already-prepared chat turn.
 
+        Events: start, delta*, done, then `data: [DONE]`. If generation
+        fails mid-stream an `error` event is sent instead of `done`
+        (status is already 200 at that point) and nothing is persisted.
+        """
         start = StartEvent(
             conversation_id=prepared.conversation_id or "",
-            message_id=message_id,
+            message_id=prepared.message_id,
             intent=prepared.resolution.intent,
         )
         yield _sse(start.model_dump_json())
@@ -194,13 +249,20 @@ class Orchestrator:
                     continue
                 accumulated += delta
                 yield _sse(DeltaEvent(content=delta).model_dump_json())
-        except AIEngineError:
-            raise
-        except Exception as exc:
-            logger.exception("Unexpected LLM stream failure")
-            raise LLMUnavailableError(
-                f"LLM stream failed: {exc}"
-            ) from exc
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("LLM stream failed")
+            await self._discard_new_conversation(prepared, user_id)
+            code = getattr(exc, "code", "LLM_UNAVAILABLE")
+            message = (
+                exc.message
+                if isinstance(exc, AIEngineError) and getattr(exc, "message", None)
+                else "The language model failed while answering."
+            )
+            yield _sse(ErrorEvent(code=code, message=message).model_dump_json())
+            yield "data: [DONE]\n\n"
+            return
+
+        sources = build_sources(prepared.passages, accumulated)
 
         # Persist only after the stream completes, so a client disconnect
         # mid-stream does not leave a partial message in memory.
@@ -209,13 +271,15 @@ class Orchestrator:
             user_id=user_id,
             question=question,
             assistant_text=accumulated,
+            sources=sources,
         )
 
         done = DoneEvent(
             data_used=prepared.data_used,
             tool_calls=prepared.tool_calls,
             language=prepared.resolution.language,
-            sources=prepared.sources,
+            sources=sources,
+            message_id=prepared.message_id,
         )
         yield _sse(done.model_dump_json())
         yield "data: [DONE]\n\n"
@@ -233,6 +297,8 @@ class Orchestrator:
         language: str,
         conversation_id: str | None,
     ) -> _PreparedTurn:
+        active_llm = llm or self._llm
+        
         if not question or not question.strip():
             raise AstrologyServiceError("Empty question.")
 
@@ -257,6 +323,7 @@ class Orchestrator:
 
         # Load or create the conversation.
         conversation = None
+        created_conversation = False
         if self._memory is not None:
             if conversation_id:
                 conversation = await self._memory.load(
@@ -272,6 +339,7 @@ class Orchestrator:
                     user_id=user_id, profile_id=profile_id
                 )
                 conversation_id = conversation.conversation_id
+                created_conversation = True
 
         # Execute the planned tools.
                 # Execute the planned tools, preferring the snapshot cache when it
@@ -363,18 +431,13 @@ class Orchestrator:
                 retrieved = []
 
         data_used = list(context.data_used)
-        sources: list[dict[str, Any]] = []
 
+        # Number the passages so the LLM can cite them as [n]; the client
+        # only receives the ones the answer really cites (see build_sources).
+        for n, passage in enumerate(retrieved, start=1):
+            passage.setdefault("id", n)
         if retrieved:
             data_used.append("RETRIEVED_KNOWLEDGE")
-            sources = [
-                {
-                    "title": r.get("title", ""),
-                    "source": r.get("source", ""),
-                    "chapter": r.get("chapter"),
-                }
-                for r in retrieved
-            ]
 
         messages = build_messages(
             context=context,
@@ -385,11 +448,25 @@ class Orchestrator:
             intent=resolution.intent,
         )
 
-        # Prompt budget guard.
-        estimated_tokens = sum(len(m["content"]) for m in messages) // 4
+        # Prompt budget guard. Leave room for the answer, and shed old
+        # conversation turns first: a long chat should degrade gracefully,
+        # not start failing with "prompt too large".
         effective = getattr(
             self._settings, "ai_effective_context_tokens", None
         ) or self._settings.ai_max_context_tokens
+        budget = int(effective * 0.8)
+        estimated_tokens = _estimate_tokens(messages)
+        while estimated_tokens > budget and history:
+            history = history[2:]
+            messages = build_messages(
+                context=context,
+                question=question,
+                language=resolution.language,
+                conversation_history=history,
+                retrieved_knowledge=retrieved,
+                intent=resolution.intent,
+            )
+            estimated_tokens = _estimate_tokens(messages)
         if estimated_tokens > effective:
             raise AstrologyServiceError(
                 f"Prompt too large ({estimated_tokens} estimated tokens; "
@@ -414,8 +491,28 @@ class Orchestrator:
             tool_calls=tool_calls,
             profile_timezone=profile.timezone,
             data_used=data_used,
-            sources=sources,
+            passages=retrieved,
+            message_id=f"msg_{_random_suffix()}",
+            created_conversation=created_conversation,
         )
+
+    async def _discard_new_conversation(
+        self, prepared: _PreparedTurn, user_id: str
+    ) -> None:
+        """Remove a conversation created for a turn that then failed, so
+        users do not accumulate empty "New conversation" rows."""
+        if (
+            self._memory is None
+            or not prepared.created_conversation
+            or prepared.conversation_id is None
+        ):
+            return
+        try:
+            await self._memory._repo.delete(
+                conversation_id=prepared.conversation_id, user_id=user_id
+            )
+        except Exception:  # noqa: BLE001 - cleanup is best-effort
+            logger.warning("could not discard empty conversation", exc_info=True)
 
     async def _persist(
         self,
@@ -424,6 +521,7 @@ class Orchestrator:
         user_id: str,
         question: str,
         assistant_text: str,
+        sources: list[dict[str, Any]] | None = None,
     ) -> None:
         if self._memory is None or prepared.conversation_id is None:
             return
@@ -442,6 +540,8 @@ class Orchestrator:
             language=prepared.resolution.language,
             intent=prepared.resolution.intent,
             data_used=prepared.data_used,
+            sources=sources or [],
+            message_id=prepared.message_id,
         )
         if prepared.conversation is not None and not prepared.conversation.messages:
             await self._memory._repo.update_title(
@@ -487,6 +587,17 @@ class Orchestrator:
         raise AstrologyServiceError(
             f"No service mapping for tool: {tool_name}"
         )
+
+
+def _estimate_tokens(messages: list[Message]) -> int:
+    """Rough token estimate. ASCII ~4 chars/token; Devanagari and other
+    non-ASCII text tokenises far worse (~1.5 chars/token)."""
+    total = 0.0
+    for m in messages:
+        text = m["content"]
+        non_ascii = sum(1 for ch in text if ord(ch) > 127)
+        total += (len(text) - non_ascii) / 4 + non_ascii / 1.5
+    return int(total)
 
 
 def _sse(json_payload: str) -> str:

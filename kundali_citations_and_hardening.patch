@@ -1,0 +1,2294 @@
+diff --git a/.env.example b/.env.example
+index c6ef364..2034bac 100644
+--- a/.env.example
++++ b/.env.example
+@@ -19,4 +19,26 @@ AI_TIMEOUT_SECONDS=180
+ AI_MAX_CONTEXT_TOKENS=4096
+ AI_EFFECTIVE_CONTEXT_TOKENS=4096
+ AI_MAX_MESSAGE_CHARS=4000
+-AI_MAX_TOOL_CALLS_PER_REQUEST=8
+\ No newline at end of file
++AI_MAX_TOOL_CALLS_PER_REQUEST=8
++
++# ---------------------------------------------------------------------------
++# Auth / browser access
++# ---------------------------------------------------------------------------
++# Local development ONLY: accept the X-User-ID header as identity.
++# Leave unset/false anywhere else. Production must use JWT.
++ALLOW_DEV_AUTH=true
++# JSON list of origins allowed to call the API from a browser (your React app).
++CORS_ORIGINS=["http://localhost:5173","http://localhost:3000"]
++# Required in production (boot fails with the default secret when ENVIRONMENT=production).
++# JWT_SECRET_KEY=change-me
++# ENVIRONMENT=production
++AI_RATE_LIMIT_PER_MINUTE=30
++
++# ---------------------------------------------------------------------------
++# RAG / Ollama extras
++# ---------------------------------------------------------------------------
++RAG_ENABLED=true
++RAG_TOP_K=4
++RAG_MIN_RELEVANCE=0.4
++AI_MAX_OUTPUT_TOKENS=1200
++OLLAMA_KEEP_ALIVE=30m
+diff --git a/.gitignore b/.gitignore
+new file mode 100644
+index 0000000..aecad90
+--- /dev/null
++++ b/.gitignore
+@@ -0,0 +1,18 @@
++# Python
++__pycache__/
++*.py[cod]
++.pytest_cache/
++.ruff_cache/
++.venv/
++venv/
++
++# Secrets / local config  (copy .env.example -> .env)
++.env
++
++# Local vector DB: rebuild with scripts/ingest_knowledge.py
++data/chroma/
++
++# OS / editor
++.DS_Store
++.idea/
++.vscode/
+diff --git a/app/ai_engine/api/chat.py b/app/ai_engine/api/chat.py
+index 07663e8..d44adad 100644
+--- a/app/ai_engine/api/chat.py
++++ b/app/ai_engine/api/chat.py
+@@ -26,6 +26,8 @@ from fastapi.responses import StreamingResponse
+ 
+ from fastapi import APIRouter, Depends, status
+ 
++from app.core.rate_limit import ai_rate_limit
++
+ from app.ai_engine.api.deps import get_llm_provider_dep, get_orchestrator
+ from app.ai_engine.config import AISettings, get_ai_settings
+ from app.ai_engine.exceptions import AIEngineError, LLMUnavailableError
+@@ -46,6 +48,7 @@ router = APIRouter()
+ 
+ @router.post(
+     "/ai/chat",
++    dependencies=[Depends(ai_rate_limit)],
+     response_model=ChatResponse,
+     status_code=status.HTTP_200_OK,
+     summary="Ask a natural-language question about a birth profile.",
+@@ -98,7 +101,7 @@ async def chat(
+         user_id=user_id,
+         question=body.message,
+         language=body.language,
+-        conversation_id=body.conversation_id,   # ← ADD THIS
++        conversation_id=body.conversation_id,
+     )
+ 
+     # conversation_id is echoed from the request in Phase 3. Phase 4 will
+@@ -106,7 +109,9 @@ async def chat(
+     # without a conversation_id gets a fresh one so the frontend contract
+     # is stable — but nothing is stored yet.
+     conversation_id = result.conversation_id or "conv_missing"
+-    message_id = f"msg_{uuid.uuid4().hex}"
++    # Same id that was stored with the message, so GET /ai/conversations/{id}
++    # returns the message_id the client already holds.
++    message_id = result.message_id or f"msg_{uuid.uuid4().hex}"
+ 
+     return ChatResponse(
+         conversation_id=conversation_id,
+@@ -129,6 +134,7 @@ async def chat(
+ 
+ @router.post(
+     "/ai/chat/stream",
++    dependencies=[Depends(ai_rate_limit)],
+     summary="Stream a chat answer as Server-Sent Events.",
+     responses={
+         200: {"content": {"text/event-stream": {}}},
+@@ -149,8 +155,12 @@ async def chat_stream(
+       data: {"type":"start","conversation_id":"...","message_id":"...","intent":"..."}
+       data: {"type":"delta","content":"..."}
+       ...
+-      data: {"type":"done","data_used":[...],"tool_calls":[...],"language":"..."}
++      data: {"type":"done","data_used":[...],"tool_calls":[...],"language":"...",
++             "sources":[...],"message_id":"..."}
+       data: [DONE]
++
++    On a mid-stream failure `done` is replaced by
++      data: {"type":"error","code":"...","message":"..."}
+     """
+     if len(body.message) > settings.ai_max_message_chars:
+         from app.ai_engine.exceptions import AstrologyServiceError
+@@ -159,13 +169,20 @@ async def chat_stream(
+             f"limit {settings.ai_max_message_chars})."
+         )
+ 
++    # Run everything that can fail BEFORE streaming starts, so a missing
++    # profile / bad question / oversized prompt is a normal JSON error
++    # with the right HTTP status (404 / 4xx) instead of a broken stream.
++    prepared = await orchestrator.prepare_turn(
++        profile_id=body.profile_id,
++        user_id=user_id,
++        question=body.message,
++        language=body.language,
++        conversation_id=body.conversation_id,
++    )
++
+     return StreamingResponse(
+-        orchestrator.answer_stream(
+-            profile_id=body.profile_id,
+-            user_id=user_id,
+-            question=body.message,
+-            language=body.language,
+-            conversation_id=body.conversation_id,
++        orchestrator.stream_prepared(
++            prepared, user_id=user_id, question=body.message
+         ),
+         media_type="text/event-stream",
+         headers={
+diff --git a/app/ai_engine/api/conversations.py b/app/ai_engine/api/conversations.py
+index 56dd290..02c9e22 100644
+--- a/app/ai_engine/api/conversations.py
++++ b/app/ai_engine/api/conversations.py
+@@ -87,6 +87,7 @@ async def get_conversation(
+                 language=m.language,
+                 intent=m.intent,
+                 data_used=m.data_used,
++                sources=m.sources,
+                 created_at=m.created_at,
+             )
+             for m in doc.messages
+@@ -99,6 +100,7 @@ async def get_conversation(
+ @router.delete(
+     "/ai/conversations/{conversation_id}",
+     status_code=status.HTTP_204_NO_CONTENT,
++    response_model=None,
+     summary="Delete a conversation.",
+     responses={
+         404: {"description": "Conversation not found or not owned."},
+diff --git a/app/ai_engine/config.py b/app/ai_engine/config.py
+index 399b010..7fca826 100644
+--- a/app/ai_engine/config.py
++++ b/app/ai_engine/config.py
+@@ -84,6 +84,16 @@ class AISettings(BaseSettings):
+         le=32768,
+         description="Effective model context window. Used by the prompt-budget guard.",
+     )
++    ai_max_output_tokens: int = Field(
++        default=1200,
++        ge=64,
++        le=8192,
++        description="Cap on generated tokens per answer (Ollama num_predict).",
++    )
++    ollama_keep_alive: str = Field(
++        default="30m",
++        description="How long Ollama keeps the model loaded after a request.",
++    )
+     ai_max_tool_calls_per_request: int = Field(
+         default=8,
+         ge=1,
+diff --git a/app/ai_engine/llm/ollama_provider.py b/app/ai_engine/llm/ollama_provider.py
+index cec6bcd..36d0b88 100644
+--- a/app/ai_engine/llm/ollama_provider.py
++++ b/app/ai_engine/llm/ollama_provider.py
+@@ -69,16 +69,24 @@ class OllamaProvider(LLMProvider):
+             "model": self._model,
+             "messages": messages,
+             "stream": False,
++            "keep_alive": self._settings.ollama_keep_alive,
+             "options": {
+                 "temperature": (
+                     self._settings.ai_temperature
+                     if temperature is None
+                     else temperature
+                 ),
++                # Without num_ctx Ollama silently uses its small default
++                # and truncates the prompt (system rules + citation
++                # instructions are at the start and get cut first).
++                "num_ctx": self._settings.ai_max_context_tokens,
+             },
+         }
+-        if max_tokens is not None:
+-            payload["options"]["num_predict"] = max_tokens
++        payload["options"]["num_predict"] = (
++            max_tokens
++            if max_tokens is not None
++            else self._settings.ai_max_output_tokens
++        )
+ 
+         try:
+             async with httpx.AsyncClient(
+@@ -146,17 +154,21 @@ class OllamaProvider(LLMProvider):
+             "model": self._model,
+             "messages": messages,
+             "stream": True,
++            "keep_alive": self._settings.ollama_keep_alive,
+             "options": {
+                 "temperature": (
+                     self._settings.ai_temperature
+                     if temperature is None
+                     else temperature
+                 ),
+-            "num_ctx": self._settings.ai_max_context_tokens,
++                "num_ctx": self._settings.ai_max_context_tokens,
+             },
+         }
+-        if max_tokens is not None:
+-            payload["options"]["num_predict"] = max_tokens
++        payload["options"]["num_predict"] = (
++            max_tokens
++            if max_tokens is not None
++            else self._settings.ai_max_output_tokens
++        )
+ 
+         try:
+             async with httpx.AsyncClient(
+diff --git a/app/ai_engine/memory/conversation_memory.py b/app/ai_engine/memory/conversation_memory.py
+index 01dc6b9..21a41b5 100644
+--- a/app/ai_engine/memory/conversation_memory.py
++++ b/app/ai_engine/memory/conversation_memory.py
+@@ -79,15 +79,20 @@ class ConversationMemory:
+         language: str,
+         intent: str | None,
+         data_used: list[str] | None = None,
++        sources: list[dict] | None = None,
++        message_id: str | None = None,
+     ) -> ConversationDocument | None:
+         msg = MessageDocument(
+-            message_id=self._repo.generate_message_id(),
++            # Reuse the id already shown to the client so GET /conversations
++            # returns the same message_id the chat response carried.
++            message_id=message_id or self._repo.generate_message_id(),
+             role="assistant",
+             content=content,
+             language=language,
+             created_at=datetime.now(timezone.utc),
+             intent=intent,
+             data_used=list(data_used or []),
++            sources=list(sources or []),
+         )
+         return await self._repo.append_message(
+             conversation_id=conversation_id, user_id=user_id, message=msg
+diff --git a/app/ai_engine/memory/conversation_models.py b/app/ai_engine/memory/conversation_models.py
+index 96bfe94..c5ffe2c 100644
+--- a/app/ai_engine/memory/conversation_models.py
++++ b/app/ai_engine/memory/conversation_models.py
+@@ -37,6 +37,9 @@ class MessageDocument(BaseModel):
+     # Optional metadata for observability, never shown to the LLM.
+     intent: str | None = None
+     data_used: list[str] = Field(default_factory=list)
++    # Cited classical-text passages (assistant messages only), so the
++    # frontend can re-render citations when it reloads a conversation.
++    sources: list[dict] = Field(default_factory=list)
+ 
+ 
+ class ConversationDocument(BaseModel):
+diff --git a/app/ai_engine/memory/conversation_repository.py b/app/ai_engine/memory/conversation_repository.py
+index 856d7a0..ad3348e 100644
+--- a/app/ai_engine/memory/conversation_repository.py
++++ b/app/ai_engine/memory/conversation_repository.py
+@@ -63,6 +63,7 @@ class ConversationRepository:
+                     created_at=m["created_at"],
+                     intent=m.get("intent"),
+                     data_used=m.get("data_used", []),
++                    sources=m.get("sources", []),
+                 )
+                 for m in doc.get("messages", [])
+             ],
+@@ -125,6 +126,7 @@ class ConversationRepository:
+             "created_at": message.created_at,
+             "intent": message.intent,
+             "data_used": list(message.data_used),
++            "sources": list(message.sources),
+         }
+ 
+         result = await self._collection.find_one_and_update(
+diff --git a/app/ai_engine/orchestration/orchestrator.py b/app/ai_engine/orchestration/orchestrator.py
+index ff8891e..d90a03a 100644
+--- a/app/ai_engine/orchestration/orchestrator.py
++++ b/app/ai_engine/orchestration/orchestrator.py
+@@ -36,9 +36,11 @@ from app.ai_engine.orchestration.workflow_router import (
+     plan_tools,
+ )
+ from app.ai_engine.prompts.interpretation_prompt import build_messages
++from app.ai_engine.retrieval.citations import build_sources
+ from app.ai_engine.schemas.chat_stream import (
+     DeltaEvent,
+     DoneEvent,
++    ErrorEvent,
+     StartEvent,
+ )
+ from app.ai_engine.tools.tool_registry import ToolRegistry
+@@ -60,6 +62,7 @@ class ChatAnswer:
+     intent: str
+     conversation_id: str | None
+     generated_at: datetime
++    message_id: str = ""
+ 
+ 
+ @dataclass
+@@ -74,7 +77,12 @@ class _PreparedTurn:
+     tool_calls: list[dict[str, Any]]
+     profile_timezone: str
+     data_used: list[str]
+-    sources: list[dict[str, Any]]
++    # Retrieved passages WITH ids; `sources` for the client is derived from
++    # these after generation, keeping only the passages the answer cites.
++    passages: list[dict[str, Any]]
++    message_id: str
++    created_conversation: bool = False
++
+ 
+ class Orchestrator:
+     def __init__(
+@@ -128,29 +136,57 @@ class Orchestrator:
+                 messages=prepared.messages,
+             )
+         except AIEngineError:
++            await self._discard_new_conversation(prepared, user_id)
+             raise
+         except Exception as exc:
++            await self._discard_new_conversation(prepared, user_id)
+             logger.exception("Unexpected LLM generation failure")
+             raise LLMUnavailableError(
+                 f"LLM call failed unexpectedly: {exc}"
+             ) from exc
+ 
++        sources = build_sources(prepared.passages, llm_response.text)
+         await self._persist(
+             prepared=prepared,
+             user_id=user_id,
+             question=question,
+             assistant_text=llm_response.text,
++            sources=sources,
+         )
+ 
+         return ChatAnswer(
+             answer=llm_response.text,
+             language=prepared.resolution.language,
+             data_used=prepared.data_used,
+-            sources=prepared.sources,
++            sources=sources,
+             tool_calls=prepared.tool_calls,
+             intent=prepared.resolution.intent,
+             conversation_id=prepared.conversation_id,
+             generated_at=datetime.now(timezone.utc),
++            message_id=prepared.message_id,
++        )
++
++    async def prepare_turn(
++        self,
++        *,
++        profile_id: str,
++        user_id: str,
++        question: str,
++        language: str = "auto",
++        conversation_id: str | None = None,
++    ) -> _PreparedTurn:
++        """Do everything that can fail BEFORE the first streamed byte.
++
++        The endpoint awaits this first, so a missing profile (404), a bad
++        question (4xx) or an oversized prompt return a proper JSON error
++        with the right HTTP status instead of a broken event stream.
++        """
++        return await self._prepare(
++            profile_id=profile_id,
++            user_id=user_id,
++            question=question,
++            language=language,
++            conversation_id=conversation_id,
+         )
+ 
+     async def answer_stream(
+@@ -162,25 +198,39 @@ class Orchestrator:
+         language: str = "auto",
+         conversation_id: str | None = None,
+     ) -> AsyncIterator[str]:
+-        """Yield Server-Sent Events for one chat turn.
++        """Convenience wrapper: prepare, then stream. Used by tests/scripts.
+ 
+-        The stream is a sequence of `data: {json}\\n\\n` lines followed by
+-        a terminal `data: [DONE]\\n\\n`. The caller (the endpoint) wraps
+-        this in StreamingResponse with media_type=text/event-stream.
++        The HTTP endpoint calls prepare_turn() itself and then
++        stream_prepared(), so preparation errors are real HTTP errors.
+         """
+-        prepared = await self._prepare(
++        prepared = await self.prepare_turn(
+             profile_id=profile_id,
+             user_id=user_id,
+             question=question,
+             language=language,
+-            conversation_id=conversation_id
++            conversation_id=conversation_id,
+         )
++        async for chunk in self.stream_prepared(
++            prepared, user_id=user_id, question=question
++        ):
++            yield chunk
+ 
+-        message_id = f"msg_{_random_suffix()}"
++    async def stream_prepared(
++        self,
++        prepared: _PreparedTurn,
++        *,
++        user_id: str,
++        question: str,
++    ) -> AsyncIterator[str]:
++        """Yield Server-Sent Events for one already-prepared chat turn.
+ 
++        Events: start, delta*, done, then `data: [DONE]`. If generation
++        fails mid-stream an `error` event is sent instead of `done`
++        (status is already 200 at that point) and nothing is persisted.
++        """
+         start = StartEvent(
+             conversation_id=prepared.conversation_id or "",
+-            message_id=message_id,
++            message_id=prepared.message_id,
+             intent=prepared.resolution.intent,
+         )
+         yield _sse(start.model_dump_json())
+@@ -194,13 +244,20 @@ class Orchestrator:
+                     continue
+                 accumulated += delta
+                 yield _sse(DeltaEvent(content=delta).model_dump_json())
+-        except AIEngineError:
+-            raise
+-        except Exception as exc:
+-            logger.exception("Unexpected LLM stream failure")
+-            raise LLMUnavailableError(
+-                f"LLM stream failed: {exc}"
+-            ) from exc
++        except Exception as exc:  # noqa: BLE001
++            logger.exception("LLM stream failed")
++            await self._discard_new_conversation(prepared, user_id)
++            code = getattr(exc, "code", "LLM_UNAVAILABLE")
++            message = (
++                exc.message
++                if isinstance(exc, AIEngineError) and getattr(exc, "message", None)
++                else "The language model failed while answering."
++            )
++            yield _sse(ErrorEvent(code=code, message=message).model_dump_json())
++            yield "data: [DONE]\n\n"
++            return
++
++        sources = build_sources(prepared.passages, accumulated)
+ 
+         # Persist only after the stream completes, so a client disconnect
+         # mid-stream does not leave a partial message in memory.
+@@ -209,13 +266,15 @@ class Orchestrator:
+             user_id=user_id,
+             question=question,
+             assistant_text=accumulated,
++            sources=sources,
+         )
+ 
+         done = DoneEvent(
+             data_used=prepared.data_used,
+             tool_calls=prepared.tool_calls,
+             language=prepared.resolution.language,
+-            sources=prepared.sources,
++            sources=sources,
++            message_id=prepared.message_id,
+         )
+         yield _sse(done.model_dump_json())
+         yield "data: [DONE]\n\n"
+@@ -257,6 +316,7 @@ class Orchestrator:
+ 
+         # Load or create the conversation.
+         conversation = None
++        created_conversation = False
+         if self._memory is not None:
+             if conversation_id:
+                 conversation = await self._memory.load(
+@@ -272,6 +332,7 @@ class Orchestrator:
+                     user_id=user_id, profile_id=profile_id
+                 )
+                 conversation_id = conversation.conversation_id
++                created_conversation = True
+ 
+         # Execute the planned tools.
+                 # Execute the planned tools, preferring the snapshot cache when it
+@@ -363,18 +424,13 @@ class Orchestrator:
+                 retrieved = []
+ 
+         data_used = list(context.data_used)
+-        sources: list[dict[str, Any]] = []
+ 
++        # Number the passages so the LLM can cite them as [n]; the client
++        # only receives the ones the answer really cites (see build_sources).
++        for n, passage in enumerate(retrieved, start=1):
++            passage.setdefault("id", n)
+         if retrieved:
+             data_used.append("RETRIEVED_KNOWLEDGE")
+-            sources = [
+-                {
+-                    "title": r.get("title", ""),
+-                    "source": r.get("source", ""),
+-                    "chapter": r.get("chapter"),
+-                }
+-                for r in retrieved
+-            ]
+ 
+         messages = build_messages(
+             context=context,
+@@ -385,11 +441,25 @@ class Orchestrator:
+             intent=resolution.intent,
+         )
+ 
+-        # Prompt budget guard.
+-        estimated_tokens = sum(len(m["content"]) for m in messages) // 4
++        # Prompt budget guard. Leave room for the answer, and shed old
++        # conversation turns first: a long chat should degrade gracefully,
++        # not start failing with "prompt too large".
+         effective = getattr(
+             self._settings, "ai_effective_context_tokens", None
+         ) or self._settings.ai_max_context_tokens
++        budget = int(effective * 0.8)
++        estimated_tokens = _estimate_tokens(messages)
++        while estimated_tokens > budget and history:
++            history = history[2:]
++            messages = build_messages(
++                context=context,
++                question=question,
++                language=resolution.language,
++                conversation_history=history,
++                retrieved_knowledge=retrieved,
++                intent=resolution.intent,
++            )
++            estimated_tokens = _estimate_tokens(messages)
+         if estimated_tokens > effective:
+             raise AstrologyServiceError(
+                 f"Prompt too large ({estimated_tokens} estimated tokens; "
+@@ -414,9 +484,29 @@ class Orchestrator:
+             tool_calls=tool_calls,
+             profile_timezone=profile.timezone,
+             data_used=data_used,
+-            sources=sources,
++            passages=retrieved,
++            message_id=f"msg_{_random_suffix()}",
++            created_conversation=created_conversation,
+         )
+ 
++    async def _discard_new_conversation(
++        self, prepared: _PreparedTurn, user_id: str
++    ) -> None:
++        """Remove a conversation created for a turn that then failed, so
++        users do not accumulate empty "New conversation" rows."""
++        if (
++            self._memory is None
++            or not prepared.created_conversation
++            or prepared.conversation_id is None
++        ):
++            return
++        try:
++            await self._memory._repo.delete(
++                conversation_id=prepared.conversation_id, user_id=user_id
++            )
++        except Exception:  # noqa: BLE001 - cleanup is best-effort
++            logger.warning("could not discard empty conversation", exc_info=True)
++
+     async def _persist(
+         self,
+         *,
+@@ -424,6 +514,7 @@ class Orchestrator:
+         user_id: str,
+         question: str,
+         assistant_text: str,
++        sources: list[dict[str, Any]] | None = None,
+     ) -> None:
+         if self._memory is None or prepared.conversation_id is None:
+             return
+@@ -442,6 +533,8 @@ class Orchestrator:
+             language=prepared.resolution.language,
+             intent=prepared.resolution.intent,
+             data_used=prepared.data_used,
++            sources=sources or [],
++            message_id=prepared.message_id,
+         )
+         if prepared.conversation is not None and not prepared.conversation.messages:
+             await self._memory._repo.update_title(
+@@ -489,6 +582,17 @@ class Orchestrator:
+         )
+ 
+ 
++def _estimate_tokens(messages: list[Message]) -> int:
++    """Rough token estimate. ASCII ~4 chars/token; Devanagari and other
++    non-ASCII text tokenises far worse (~1.5 chars/token)."""
++    total = 0.0
++    for m in messages:
++        text = m["content"]
++        non_ascii = sum(1 for ch in text if ord(ch) > 127)
++        total += (len(text) - non_ascii) / 4 + non_ascii / 1.5
++    return int(total)
++
++
+ def _sse(json_payload: str) -> str:
+     return f"data: {json_payload}\n\n"
+ 
+diff --git a/app/ai_engine/prompts/interpretation_prompt.py b/app/ai_engine/prompts/interpretation_prompt.py
+index ab335f5..ca967e2 100644
+--- a/app/ai_engine/prompts/interpretation_prompt.py
++++ b/app/ai_engine/prompts/interpretation_prompt.py
+@@ -120,14 +120,21 @@ def build_messages(
+ 
+     if knowledge_block is not None:
+         sections.append(
+-            "REFERENCE KNOWLEDGE (general interpretation only, "
+-            "not user-specific facts).\n\n"
+-            "MANDATORY CITATION: This section is present, so you MUST "
+-            "cite the source. Begin your answer with "
+-            "'According to <source title>...' and cite the source title "
+-            "whenever you draw on this content. Answers that do not "
+-            "cite the provided reference knowledge are non-compliant.\n\n"
+-            "Reference content:\n" + knowledge_block
++            "REFERENCE PASSAGES (classical text; general interpretation "
++            "only, never user-specific facts).\n\n"
++            "CITATION RULES:\n"
++            "- Each passage has a number like [1]. When a sentence of "
++            "your answer is based on a passage, end that sentence with "
++            "its marker, e.g. \"... gives authority [2].\"\n"
++            "- Cite ONLY passages you actually used. Never cite a passage "
++            "that is not relevant to the question, and never invent a "
++            "number or a source.\n"
++            "- If none of the passages help, do not cite anything and do "
++            "not mention the passages at all.\n"
++            "- Facts about the user's chart come from CALCULATED CHART "
++            "DATA and are never cited. Passages marked (commentary) are "
++            "the translator's notes, not Parasara's verses.\n\n"
++            "Passages:\n" + knowledge_block
+         )
+ 
+     intent_focus = _INTENT_FOCUS.get(intent or "")
+@@ -180,11 +187,21 @@ def _serialize_knowledge(
+         return None
+     lines: list[str] = []
+     for i, item in enumerate(knowledge, start=1):
+-        title = item.get("title") or f"Reference {i}"
++        # Use the retriever's id so [n] in the answer maps to metadata.
++        pid = item.get("id") or i
++        title = item.get("title") or f"Reference {pid}"
+         content = (item.get("content") or "").strip()
+         if not content:
+             continue
+-        lines.append(f"[{i}] {title}\n{content}")
++        where = []
++        if item.get("chapter"):
++            where.append(f"Ch. {item['chapter']}")
++        if item.get("sloka"):
++            where.append(f"sloka {item['sloka']}")
++        if item.get("kind") == "commentary":
++            where.append("commentary")
++        suffix = f" ({', '.join(where)})" if where else ""
++        lines.append(f"[{pid}] {title}{suffix}\n{content}")
+     if not lines:
+         return None
+     return "\n\n".join(lines)
+diff --git a/app/ai_engine/prompts/system_prompt.py b/app/ai_engine/prompts/system_prompt.py
+index 6982e18..744709a 100644
+--- a/app/ai_engine/prompts/system_prompt.py
++++ b/app/ai_engine/prompts/system_prompt.py
+@@ -49,8 +49,8 @@ FACTUALITY — NON-NEGOTIABLE RULES
+ 
+ 7. Distinguish clearly between:
+    - "Calculated fact" (from the supplied data).
+-   - "Traditional interpretation" (from reference knowledge or your own
+-     training).
++   - "Traditional interpretation" (from the numbered reference passages,
++     which you cite, or from your own training, which you do not cite).
+ 
+ 8. When you draw on general Vedic tradition (for example, "Venus is
+    associated with love") rather than on the supplied calculated data,
+@@ -142,10 +142,12 @@ USER GUIDANCE AND QUESTION SCOPE
+     is unclear, ask for clarification instead of answering a question
+     they did not ask.
+ 
+-24. When you draw on retrieved reference knowledge, name the source
+-    explicitly (for example, "According to the Brihat Parashara Hora
+-    Shastra..."). Do not present retrieved content as if you recalled it
+-    from your own knowledge.
++24. When a sentence is based on a numbered reference passage, end it with
++    that passage's marker, for example [1]. Cite only passages you really
++    used and never invent a marker. If no passage is relevant, cite
++    nothing. Do not present retrieved content as if you recalled it from
++    your own knowledge, and never attribute your own general knowledge to
++    a passage.
+ 
+ 25. Do not volunteer adjacent topics, alternative questions, or
+     follow-up offers unless the user explicitly asks for them.
+diff --git a/app/ai_engine/retrieval/citations.py b/app/ai_engine/retrieval/citations.py
+new file mode 100644
+index 0000000..eb5a129
+--- /dev/null
++++ b/app/ai_engine/retrieval/citations.py
+@@ -0,0 +1,77 @@
++"""Turn retrieved passages into API-facing source references.
++
++The LLM is told to cite passages as [1], [2] ... in its answer. After
++generation we parse those markers and return ONLY the passages the model
++actually cited. This replaces "every retrieved chunk is a source", which
++made the frontend show citations the answer never used.
++"""
++
++from __future__ import annotations
++
++import re
++from typing import Any
++
++_MARKER_RE = re.compile(r"\[(\d{1,2})\]")
++
++
++def format_label(p: dict[str, Any]) -> str:
++    """Human label, e.g. 'BPHS Vol I, Ch. 24 (Effects Of The Bhava Lords), sloka 4, p. 205'."""
++    parts = [p.get("title") or "Reference"]
++    ch = p.get("chapter")
++    if ch:
++        ch_title = p.get("chapter_title")
++        parts.append(f"Ch. {ch}" + (f" ({ch_title})" if ch_title else ""))
++    if p.get("sloka"):
++        parts.append(f"sloka {p['sloka']}")
++    if p.get("page"):
++        parts.append(f"p. {p['page']}")
++    return ", ".join(parts)
++
++
++def to_source_ref(p: dict[str, Any], *, cited: bool) -> dict[str, Any]:
++    content = (p.get("content") or "").strip()
++    snippet = content if len(content) <= 300 else content[:297].rstrip() + "..."
++    return {
++        "id": p.get("id"),
++        "title": p.get("title", ""),
++        "source": p.get("source", ""),
++        "chapter": p.get("chapter"),
++        "chapter_title": p.get("chapter_title"),
++        "sloka": p.get("sloka"),
++        "page": p.get("page"),
++        "kind": p.get("kind"),
++        "score": p.get("score"),
++        "label": format_label(p),
++        "snippet": snippet,
++        "cited": cited,
++    }
++
++
++def cited_ids(answer: str, valid_ids: set[int]) -> list[int]:
++    """Passage ids referenced as [n] in the answer, in order of first use."""
++    seen: list[int] = []
++    for m in _MARKER_RE.finditer(answer or ""):
++        n = int(m.group(1))
++        if n in valid_ids and n not in seen:
++            seen.append(n)
++    return seen
++
++
++def build_sources(
++    passages: list[dict[str, Any]], answer: str
++) -> list[dict[str, Any]]:
++    """Sources the answer actually cites (cited=True), de-duplicated.
++
++    If the model cited nothing, return [] on purpose: no citation is more
++    honest than attaching passages the answer did not use.
++    """
++    by_id = {p["id"]: p for p in passages if p.get("id") is not None}
++    ids = cited_ids(answer, set(by_id))
++    return [to_source_ref(by_id[i], cited=True) for i in ids]
++
++
++def build_candidate_sources(
++    passages: list[dict[str, Any]],
++) -> list[dict[str, Any]]:
++    """All retrieved passages, flagged cited=False (shown before the answer)."""
++    return [to_source_ref(p, cited=False) for p in passages]
+diff --git a/app/ai_engine/retrieval/document_processor.py b/app/ai_engine/retrieval/document_processor.py
+index b279c85..d0750b5 100644
+--- a/app/ai_engine/retrieval/document_processor.py
++++ b/app/ai_engine/retrieval/document_processor.py
+@@ -23,6 +23,10 @@ class Chunk:
+     id: str
+     text: str
+     metadata: dict
++    # Text that is actually embedded. It carries a short "where am I"
++    # prefix (book / chapter / sloka) that improves retrieval but is NOT
++    # shown to the LLM or the user. Empty -> embed `text` as-is.
++    embed_text: str = ""
+ 
+ 
+ def load_text(path: Path) -> str:
+@@ -89,4 +93,412 @@ def chunk_text(
+         buffer_len += len(para)
+ 
+     flush()
+-    return chunks
+\ No newline at end of file
++    return chunks
++
++
++# ---------------------------------------------------------------------------
++# Structured parsing for scanned classical texts (BPHS-style)
++# ---------------------------------------------------------------------------
++#
++# The BPHS scan has a regular layout that we can exploit so that every
++# chunk knows WHERE it came from (chapter, sloka range, page) and WHAT it
++# is (the verse translation, or the translator's own commentary):
++#
++#   * running headers   "Brihat Parasara Hora Sastra"   (OCR-garbled often)
++#   * chapter markers   a line that is just "Chapter 17"
++#   * page numbers      a lone number next to a header / chapter marker
++#   * sloka starts      "11-17. ARGALA EFFECTS : ..."
++#   * commentary        paragraphs starting with "Notes :"
++#
++# Anything that does not match these rules is treated as a continuation of
++# the previous paragraph, so the parser degrades gracefully on noisy OCR.
++
++_HEADER_RE = re.compile(r"^\s*Brihat\s+\S+\s+\S+\s+\S+\s*$", re.IGNORECASE)
++_CHAPTER_RE = re.compile(r"^\s*Chapter\s+'?(\d{1,2})\s*$", re.IGNORECASE)
++_PAGE_RE = re.compile(r"^\s*(\d{1,3})\s*$")
++_SLOKA_RE = re.compile(r"^\s*(\d{1,3})(?:\s*[-\u2013\u2014]\s*(\d{1,3}))?\s*\.\s+(?=\S)")
++_NOTES_RE = re.compile(r"^\s*Notes?\s*[:;.]", re.IGNORECASE)
++_WEIRD_CHARS_RE = re.compile(r"[\^\*~|\\<>{}]")
++
++MIN_CHUNK_CHARS = 350
++
++
++@dataclass
++class _Unit:
++    kind: str  # "sloka" | "commentary" | "text"
++    chapter: int
++    page: int | None
++    sloka_start: int | None
++    sloka_end: int | None
++    parts: list[str]
++
++
++def _is_garbage(par: str) -> bool:
++    """True for OCR noise such as scanned Sanskrit lines ("fa-TTOST I")."""
++    compact = re.sub(r"\s+", "", par)
++    if not compact:
++        return True
++    ascii_letters = sum(1 for c in compact if c.isascii() and c.isalpha())
++    if ascii_letters / len(compact) < 0.55:
++        return True
++    words = par.split()
++    weird = sum(1 for w in words if _WEIRD_CHARS_RE.search(w))
++    if weird >= 2:
++        return True
++
++    def wordlike(w: str) -> bool:
++        return (
++            not _WEIRD_CHARS_RE.search(w)
++            and re.search(r"[A-Za-z]{2,}", w) is not None
++            and re.search(r"[AEIOUYaeiouy]", w) is not None
++        )
++
++    if len(words) >= 3 and sum(wordlike(w) for w in words) / len(words) < 0.5:
++        return True
++    return False
++
++
++def _accept_chapter(current: int | None, n: int) -> bool:
++    """Guard against OCR misreads: chapters only move forward by 0..2."""
++    if current is None:
++        return n <= 3
++    return current <= n <= current + 2
++
++
++def _accept_page(current: int | None, n: int) -> bool:
++    if n < 1:
++        return False
++    return current is None or current <= n <= current + 6
++
++
++_TOKEN_NOISE_RE = re.compile(r"[\^\*~|\\<>{}]|[a-z][A-Z]")
++
++
++def _strip_noise_tokens(par: str) -> str:
++    """Drop stray scanned-Sanskrit tokens glued into English text."""
++    return " ".join(w for w in par.split() if not _TOKEN_NOISE_RE.search(w))
++
++
++def _classify_lines(lines: list[str]) -> list[str]:
++    """Label each line: B(lank) H(eader) C(hapter) P(age) T(ext)."""
++    labels = []
++    for line in lines:
++        if not line.strip():
++            labels.append("B")
++        elif _HEADER_RE.match(line):
++            labels.append("H")
++        elif _CHAPTER_RE.match(line):
++            labels.append("C")
++        elif _PAGE_RE.match(line):
++            labels.append("N")  # lone number; page only if next to H/C
++        else:
++            labels.append("T")
++    nonblank = [i for i, lab in enumerate(labels) if lab != "B"]
++    for pos, i in enumerate(nonblank):
++        if labels[i] != "N":
++            continue
++        prev_l = labels[nonblank[pos - 1]] if pos > 0 else None
++        next_l = labels[nonblank[pos + 1]] if pos + 1 < len(nonblank) else None
++        labels[i] = "P" if (prev_l in ("H", "C") or next_l in ("H", "C")) else "T"
++    return labels
++
++
++def parse_structured_units(text: str) -> list[_Unit]:
++    """Split a BPHS-style text into sloka / commentary units with metadata."""
++    # Re-join words hyphenated across line breaks: "bene-\n fic" -> "benefic".
++    text = re.sub(r"(?<=[A-Za-z])-[ \t]*\n[ \t]*(?=[a-z])", "", text)
++    lines = text.split("\n")
++    labels = _classify_lines(lines)
++
++    # Front matter = everything before the first plausible chapter marker.
++    first_chapter_idx = next(
++        (
++            i
++            for i, lab in enumerate(labels)
++            if lab == "C" and _accept_chapter(None, int(_CHAPTER_RE.match(lines[i]).group(1)))
++        ),
++        None,
++    )
++    if first_chapter_idx is None:
++        return []
++
++    units: list[_Unit] = []
++    current: _Unit | None = None
++    chapter: int | None = None
++    page: int | None = None
++    pending_page: int | None = None  # candidate seen while out of sequence
++    # A page number is only trusted inside the chapter where it was read.
++    # If the scan lacks page markers for a stretch, we store "unknown"
++    # instead of carrying a stale page into the next chapter.
++    page_fresh = False
++    last_sloka_end: int | None = None
++    para_lines: list[str] = []
++    para_page: int | None = None
++
++    def flush_paragraph() -> None:
++        nonlocal current, last_sloka_end, para_lines, para_page
++        if not para_lines:
++            return
++        par = " ".join(s.strip() for s in para_lines)
++        par = re.sub(r"\s+", " ", par).strip()
++        para_lines = []
++        pg, para_page = para_page, None
++        if chapter is None or not par or _is_garbage(par):
++            return
++        par = _strip_noise_tokens(par)
++        if not par:
++            return
++
++        sm = _SLOKA_RE.match(par)
++        if sm:
++            start = int(sm.group(1))
++            end = int(sm.group(2) or sm.group(1))
++            plausible = (
++                last_sloka_end is None
++                or start == 1
++                or last_sloka_end < start <= last_sloka_end + 8
++            )
++            if plausible and end >= start:
++                last_sloka_end = end
++                current = _Unit("sloka", chapter, pg, start, end, [par])
++                units.append(current)
++                return
++        if _NOTES_RE.match(par):
++            current = _Unit(
++                "commentary", chapter, pg, last_sloka_end, last_sloka_end, [par]
++            )
++            # Commentary belongs to the sloka it follows.
++            if units and units[-1].chapter == chapter and units[-1].sloka_start:
++                current.sloka_start = units[-1].sloka_start
++                current.sloka_end = units[-1].sloka_end
++            units.append(current)
++            return
++        if current is not None and current.chapter == chapter:
++            current.parts.append(par)
++        else:
++            current = _Unit("text", chapter, pg, None, None, [par])
++            units.append(current)
++
++    for i in range(first_chapter_idx, len(lines)):
++        lab, line = labels[i], lines[i]
++        if lab == "B":
++            flush_paragraph()
++        elif lab == "H":
++            continue
++        elif lab == "C":
++            n = int(_CHAPTER_RE.match(line).group(1))
++            if _accept_chapter(chapter, n):
++                if n != chapter:
++                    flush_paragraph()
++                    chapter = n
++                    last_sloka_end = None
++                    current = None
++                    page_fresh = False
++        elif lab == "P":
++            n = int(_PAGE_RE.match(line).group(1))
++            if _accept_page(page, n):
++                page, pending_page, page_fresh = n, None, True
++            elif pending_page is not None and pending_page <= n <= pending_page + 6:
++                # Two consecutive out-of-sequence reads that agree with each
++                # other: the earlier accepted page was the OCR error. Re-sync.
++                page, pending_page, page_fresh = n, None, True
++            else:
++                pending_page = n
++        else:
++            if not para_lines:
++                para_page = page if page_fresh else None
++            para_lines.append(line)
++    flush_paragraph()
++    return units
++
++
++def _sloka_label(start: int | None, end: int | None) -> str | None:
++    if start is None:
++        return None
++    if end is None or end == start:
++        return str(start)
++    return f"{start}-{end}"
++
++
++def _split_sentences(text: str, limit: int) -> list[str]:
++    """Split long text on sentence ends into pieces <= limit chars."""
++    if len(text) <= limit:
++        return [text]
++    pieces: list[str] = []
++    buf = ""
++    for sent in re.split(r"(?<=[.;:?!])\s+", text):
++        while len(sent) > limit:  # pathological: no punctuation at all
++            cut = sent.rfind(" ", 0, limit)
++            cut = cut if cut > 0 else limit
++            if buf:
++                pieces.append(buf)
++                buf = ""
++            pieces.append(sent[:cut].strip())
++            sent = sent[cut:].strip()
++        if buf and len(buf) + 1 + len(sent) > limit:
++            pieces.append(buf)
++            buf = sent
++        else:
++            buf = f"{buf} {sent}".strip()
++    if buf:
++        pieces.append(buf)
++    return pieces
++
++
++# Clean chapter names for R. Santhanam's BPHS Vol I, transcribed from its own
++# contents page (the OCR of that page is too noisy to parse automatically).
++# Chapters whose title is not legible in the scan (11) are left out on purpose:
++# a missing title is better than a wrong one in a citation.
++BPHS_VOL1_CHAPTER_TITLES: dict[int, str] = {
++    1: "The Creation",
++    2: "Great Incarnations (Of The Lord)",
++    3: "Planetary Characters And Description",
++    4: "Zodiacal Signs Described",
++    5: "Special Ascendants",
++    6: "The Sixteen Divisions Of A Sign",
++    7: "Divisional Consideration",
++    8: "Aspects Of The Signs",
++    9: "Evils At Birth",
++    10: "Antidotes For Evils",
++    12: "Effects Of First House",
++    13: "Effects Of Second House",
++    14: "Effects Of The 3rd House",
++    15: "Effects Of The 4th House",
++    16: "Effects Of The 5th House",
++    17: "Effects Of The 6th House",
++    18: "Effects Of The 7th House",
++    19: "Effects Of The 8th House",
++    20: "Effects Of The 9th House",
++    21: "Effects Of The 10th House",
++    22: "Effects Of The 11th House",
++    23: "Effects Of The 12th House",
++    24: "Effects Of The Bhava Lords",
++    25: "Effects Of Non-Luminous Planets",
++    26: "Evaluation Of Planetary Aspects",
++    27: "Evaluation Of Strengths",
++    28: "Ishta And Kashta Balas",
++    29: "Bhava Padas",
++    30: "Upa Pada",
++    31: "Argala Or Planetary Intervention",
++    32: "Planetary Karakatwas",
++    33: "Effects Of Karakamsa",
++    34: "Yoga Karakas",
++    35: "Nabhasa Yogas",
++    36: "Many Other Yogas",
++    37: "Lunar Yogas",
++    38: "Solar Yogas",
++    39: "Raja Yogas",
++    40: "Yogas For Royal Association",
++    41: "Yogas For Wealth",
++    42: "Combinations For Penury",
++    43: "Longevity",
++    44: "Maraka (Killer) Planets",
++    45: "Avasthas Of Planets",
++}
++
++
++def chunk_structured(
++    text: str,
++    *,
++    source: str,
++    title: str | None = None,
++    chapter_titles: dict[int, str] | None = None,
++) -> list[Chunk]:
++    """Chunk a BPHS-style text so every chunk carries citation metadata.
++
++    Metadata keys (only set when known; Chroma rejects None values):
++      source, title, chapter (int), chapter_title, sloka ("11-17"),
++      page (int), kind ("sloka" | "commentary" | "text").
++    """
++    units = parse_structured_units(text)
++    chapter_titles = chapter_titles or {}
++    doc_title = title or source
++
++    # Merge consecutive tiny units of the same chapter+kind so that very
++    # short slokas still embed well, but never merge across kinds.
++    merged: list[_Unit] = []
++    for u in units:
++        prev = merged[-1] if merged else None
++        prev_len = len(" ".join(prev.parts)) if prev else 0
++        if (
++            prev is not None
++            and prev.chapter == u.chapter
++            and prev.kind == u.kind
++            and u.kind != "commentary"
++            and prev_len < MIN_CHUNK_CHARS
++            and prev_len + len(" ".join(u.parts)) <= TARGET_CHUNK_CHARS
++        ):
++            prev.parts.extend(u.parts)
++            prev.sloka_end = u.sloka_end if u.sloka_end is not None else prev.sloka_end
++            continue
++        merged.append(
++            _Unit(u.kind, u.chapter, u.page, u.sloka_start, u.sloka_end, list(u.parts))
++        )
++
++    chunks: list[Chunk] = []
++    for ordinal, u in enumerate(merged):
++        body = " ".join(u.parts).strip()
++        for piece_no, piece in enumerate(_split_sentences(body, TARGET_CHUNK_CHARS + 200)):
++            # Skip fragments; unlabelled short text is usually a scanned
++            # heading ("The Creation fa-TTOST I ll?ll"), not content.
++            if len(piece) < 25 or (u.kind == "text" and len(piece) < 80):
++                continue
++            sloka = _sloka_label(u.sloka_start, u.sloka_end)
++            metadata: dict = {
++                "source": source,
++                "title": doc_title,
++                "chapter": u.chapter,
++                "kind": u.kind,
++            }
++            ch_title = chapter_titles.get(u.chapter)
++            if ch_title:
++                metadata["chapter_title"] = ch_title
++            if sloka:
++                metadata["sloka"] = sloka
++            if u.page is not None:
++                metadata["page"] = u.page
++
++            where = f"{doc_title} | Chapter {u.chapter}"
++            if ch_title:
++                where += f" ({ch_title})"
++            if sloka:
++                where += f" | sloka {sloka}"
++            if u.kind == "commentary":
++                where += " | translator's commentary"
++            chunk_id = hashlib.sha256(
++                f"{source}|{u.chapter}|{sloka}|{u.kind}|{ordinal}|{piece_no}|{piece[:64]}".encode()
++            ).hexdigest()[:24]
++            chunks.append(
++                Chunk(
++                    id=chunk_id,
++                    text=piece,
++                    metadata=metadata,
++                    embed_text=f"{where}\n{piece}",
++                )
++            )
++    return chunks
++
++
++def looks_structured(text: str) -> bool:
++    """True when the text has enough BPHS-style markers to parse."""
++    chapters = len(re.findall(r"(?m)^\s*Chapter\s+'?\d{1,2}\s*$", text))
++    slokas = len(re.findall(r"(?m)^\s*\d{1,3}(?:\s*[-\u2013]\s*\d{1,3})?\s*\.\s+\S", text))
++    return chapters >= 3 and slokas >= 10
++
++
++def chunk_document(
++    text: str,
++    *,
++    source: str,
++    title: str | None = None,
++    chapter: str | None = None,
++    chapter_titles: dict[int, str] | None = None,
++) -> list[Chunk]:
++    """Pick the best chunker: structured when markers exist, else generic."""
++    if looks_structured(text):
++        chunks = chunk_structured(
++            text, source=source, title=title, chapter_titles=chapter_titles
++        )
++        if chunks:
++            return chunks
++    return chunk_text(text, source=source, title=title, chapter=chapter)
+diff --git a/app/ai_engine/retrieval/ingestion.py b/app/ai_engine/retrieval/ingestion.py
+index d48bba2..39db05d 100644
+--- a/app/ai_engine/retrieval/ingestion.py
++++ b/app/ai_engine/retrieval/ingestion.py
+@@ -5,12 +5,14 @@ from __future__ import annotations
+ from pathlib import Path
+ 
+ from app.ai_engine.retrieval.document_processor import (
+-    chunk_text,
++    chunk_document,
+     load_text,
+ )
+ from app.ai_engine.retrieval.embeddings import OllamaEmbedder
+ from app.ai_engine.retrieval.vector_store import ChromaVectorStore
+ 
++_ADD_BATCH = 256
++
+ 
+ async def ingest_file(
+     *,
+@@ -18,32 +20,48 @@ async def ingest_file(
+     source: str | None = None,
+     title: str | None = None,
+     chapter: str | None = None,
++    chapter_titles: dict[int, str] | None = None,
+     embedder: OllamaEmbedder | None = None,
+     store: ChromaVectorStore | None = None,
+ ) -> int:
+     """Ingest one text file. Returns number of chunks added.
+ 
+-    Deletes any existing chunks for the same source first, so repeated
+-    ingestion of the same file does not duplicate.
++    BPHS-style scans are parsed into sloka / commentary chunks that carry
++    chapter, sloka and page metadata; other text falls back to paragraph
++    chunking.
++
++    Order matters: everything is embedded BEFORE the old chunks are
++    deleted. If Ollama fails half-way, the existing corpus stays intact
++    (previously it was deleted first and a failure left the store empty).
++    Re-ingesting the same file replaces its chunks, so it never duplicates.
+     """
+     embedder = embedder or OllamaEmbedder()
+     store = store or ChromaVectorStore()
+ 
+     source_name = source or path.stem
+     text = load_text(path)
+-    chunks = chunk_text(
+-        text, source=source_name, title=title or source_name, chapter=chapter
++    chunks = chunk_document(
++        text,
++        source=source_name,
++        title=title or source_name,
++        chapter=chapter,
++        chapter_titles=chapter_titles,
+     )
+     if not chunks:
+         return 0
+ 
+-    store.delete_source(source_name)
+-
+-    embeddings = await embedder.embed_batch([c.text for c in chunks])
+-    store.add(
+-        ids=[c.id for c in chunks],
+-        embeddings=embeddings,
+-        documents=[c.text for c in chunks],
+-        metadatas=[c.metadata for c in chunks],
++    # May raise (Ollama down). Nothing has been modified yet if it does.
++    embeddings = await embedder.embed_batch(
++        [c.embed_text or c.text for c in chunks]
+     )
+-    return len(chunks)
+\ No newline at end of file
++
++    store.delete_source(source_name)
++    for i in range(0, len(chunks), _ADD_BATCH):
++        part = chunks[i : i + _ADD_BATCH]
++        store.add(
++            ids=[c.id for c in part],
++            embeddings=embeddings[i : i + _ADD_BATCH],
++            documents=[c.text for c in part],
++            metadatas=[c.metadata for c in part],
++        )
++    return len(chunks)
+diff --git a/app/ai_engine/retrieval/retriever.py b/app/ai_engine/retrieval/retriever.py
+index 0c9260b..08d53fb 100644
+--- a/app/ai_engine/retrieval/retriever.py
++++ b/app/ai_engine/retrieval/retriever.py
+@@ -2,12 +2,19 @@
+ 
+ from __future__ import annotations
+ 
++import logging
+ from dataclasses import dataclass
+ 
+ from app.ai_engine.config import AISettings, get_ai_settings
+ from app.ai_engine.retrieval.embeddings import OllamaEmbedder
+ from app.ai_engine.retrieval.vector_store import ChromaVectorStore
+ 
++logger = logging.getLogger(__name__)
++
++# Passage text sent to the LLM. Chunks are <= ~1000 chars after the
++# structured ingest, so this only guards against legacy oversized chunks.
++MAX_PASSAGE_CHARS = 1100
++
+ 
+ @dataclass
+ class RetrievedChunk:
+@@ -16,6 +23,11 @@ class RetrievedChunk:
+     source: str
+     chapter: str | None
+     distance: float  # 1 - cosine_similarity
++    chapter_no: int | None = None
++    chapter_title: str | None = None
++    sloka: str | None = None
++    page: int | None = None
++    kind: str | None = None  # "sloka" | "commentary" | "text"
+ 
+ 
+ class Retriever:
+@@ -47,43 +59,56 @@ class Retriever:
+         for text, meta, dist in zip(docs, metas, dists):
+             if dist > (1 - self._settings.rag_min_relevance):
+                 continue
++            meta = meta or {}
++            chapter_no = meta.get("chapter")
+             chunks.append(
+                 RetrievedChunk(
+                     text=text,
+                     title=meta.get("title", ""),
+                     source=meta.get("source", ""),
+-                    chapter=meta.get("chapter"),
++                    chapter=str(chapter_no) if chapter_no is not None else None,
+                     distance=dist,
++                    chapter_no=chapter_no if isinstance(chapter_no, int) else None,
++                    chapter_title=meta.get("chapter_title"),
++                    sloka=meta.get("sloka"),
++                    page=meta.get("page"),
++                    kind=meta.get("kind"),
+                 )
+             )
+         return chunks
+ 
+-    async def query_for_prompt(
+-        self, question: str
+-    ) -> list[dict]:
+-        """Return retrieved chunks as dicts suitable for the prompt.
++    async def query_for_prompt(self, question: str) -> list[dict]:
++        """Return retrieved passages as dicts for the prompt and the API.
++
++        Each passage has a stable 1-based ``id`` so the LLM can cite it as
++        [n] and the server can map the marker back to full metadata.
+ 
+         Returns [] if RAG is disabled, the store is empty, or the query
+-        fails. Never raises — retrieval is a best-effort enhancement.
++        fails. Never raises: retrieval is a best-effort enhancement.
+         """
+-
+         from app.ai_engine.retrieval.query_rewriter import rewrite_query
+ 
+         try:
+             expanded = rewrite_query(question)
+             chunks = await self.query(expanded)
+         except Exception as exc:  # noqa: BLE001
+-            import logging
+-            logging.getLogger(__name__).warning(
+-                "retriever: query failed: %s", exc
+-            )
++            logger.warning("retriever: query failed: %s", exc)
+             return []
+-        return [
+-            {
+-                "title": c.title,
+-                "content": c.text[:600],
+-                "source": c.source,
+-                "chapter": c.chapter,
+-            }
+-            for c in chunks
+-        ] 
+\ No newline at end of file
++
++        passages: list[dict] = []
++        for i, c in enumerate(chunks, start=1):
++            passages.append(
++                {
++                    "id": i,
++                    "title": c.title,
++                    "content": c.text[:MAX_PASSAGE_CHARS],
++                    "source": c.source,
++                    "chapter": c.chapter,
++                    "chapter_title": c.chapter_title,
++                    "sloka": c.sloka,
++                    "page": c.page,
++                    "kind": c.kind,
++                    "score": round(max(0.0, 1.0 - c.distance), 3),
++                }
++            )
++        return passages
+diff --git a/app/ai_engine/schemas/chat.py b/app/ai_engine/schemas/chat.py
+index 008a540..3386227 100644
+--- a/app/ai_engine/schemas/chat.py
++++ b/app/ai_engine/schemas/chat.py
+@@ -47,6 +47,29 @@ class ChatRequest(BaseModel):
+     )
+ 
+ 
++class SourceRef(BaseModel):
++    """One classical-text passage the answer cites.
++
++    `id` is the [n] marker used inside the answer text, so the frontend can
++    turn "[2]" into a link / popover. `label` is ready to display.
++    """
++
++    model_config = ConfigDict(extra="ignore")
++
++    id: int | None = None
++    title: str = ""
++    source: str = ""
++    chapter: str | None = None
++    chapter_title: str | None = None
++    sloka: str | None = None
++    page: int | None = None
++    kind: str | None = None
++    score: float | None = None
++    label: str = ""
++    snippet: str = ""
++    cited: bool = True
++
++
+ class DataUsedRef(BaseModel):
+     """One data source that contributed to the answer.
+ 
+@@ -86,7 +109,7 @@ class ChatResponse(BaseModel):
+     message_id: str
+     answer: str
+     language: str
+-    sources: list[dict] = Field(default_factory=list)
++    sources: list[SourceRef] = Field(default_factory=list)
+     data_used: list[DataUsedRef] = Field(default_factory=list)
+     tool_calls: list[ToolCallSummary] = Field(default_factory=list)
+     intent: str
+diff --git a/app/ai_engine/schemas/chat_stream.py b/app/ai_engine/schemas/chat_stream.py
+index 5b2268a..98121c4 100644
+--- a/app/ai_engine/schemas/chat_stream.py
++++ b/app/ai_engine/schemas/chat_stream.py
+@@ -36,6 +36,17 @@ class DeltaEvent(BaseModel):
+     content: str
+ 
+ 
++class ErrorEvent(BaseModel):
++    """Emitted instead of `done` when generation fails after the stream
++    has started (HTTP status is already 200 by then). Nothing is saved."""
++
++    model_config = ConfigDict(extra="forbid")
++
++    type: Literal["error"] = "error"
++    code: str
++    message: str
++
++
+ class DoneEvent(BaseModel):
+     model_config = ConfigDict(extra="forbid")
+ 
+@@ -43,4 +54,5 @@ class DoneEvent(BaseModel):
+     data_used: list[str]
+     tool_calls: list[dict]
+     language: str
+-    sources: list[dict] = Field(default_factory=list)
+\ No newline at end of file
++    sources: list[dict] = Field(default_factory=list)
++    message_id: str | None = None
+\ No newline at end of file
+diff --git a/app/ai_engine/schemas/conversation.py b/app/ai_engine/schemas/conversation.py
+index 273b033..a27fe1b 100644
+--- a/app/ai_engine/schemas/conversation.py
++++ b/app/ai_engine/schemas/conversation.py
+@@ -6,6 +6,8 @@ from datetime import datetime
+ 
+ from pydantic import BaseModel, ConfigDict, Field
+ 
++from app.ai_engine.schemas.chat import SourceRef
++
+ 
+ class MessageResponse(BaseModel):
+     """One message in a conversation, as returned by the API."""
+@@ -18,6 +20,7 @@ class MessageResponse(BaseModel):
+     language: str
+     intent: str | None = None
+     data_used: list[str] = Field(default_factory=list)
++    sources: list[SourceRef] = Field(default_factory=list)
+     created_at: datetime
+ 
+ 
+diff --git a/app/core/auth.py b/app/core/auth.py
+index 389b0e2..2b8b9a6 100644
+--- a/app/core/auth.py
++++ b/app/core/auth.py
+@@ -28,7 +28,7 @@ async def get_authenticated_user(
+ 
+     Priority:
+     1. Authorization: Bearer <token> (JWT validation)
+-    2. X-User-ID header (development fallback, disabled in production)
++    2. X-User-ID header (only when ALLOW_DEV_AUTH=true and not production)
+     """
+     settings = get_settings()
+ 
+@@ -56,7 +56,7 @@ async def get_authenticated_user(
+             )
+ 
+     # Development fallback: X-User-ID header
+-    if x_user_id and settings.environment != "production":
++    if x_user_id and settings.allow_dev_auth and settings.environment != "production":
+         return AuthenticatedUser(
+             user_id=x_user_id,
+             email=None,
+@@ -67,8 +67,7 @@ async def get_authenticated_user(
+         status_code=status.HTTP_401_UNAUTHORIZED,
+         detail=(
+             "Authentication required. Provide either an "
+-            "Authorization: Bearer <token> header or an X-User-ID header "
+-            "(development only)."
++            "Authorization: Bearer <token> header."
+         ),
+         headers={"WWW-Authenticate": "Bearer"},
+     )
+\ No newline at end of file
+diff --git a/app/core/config.py b/app/core/config.py
+index 6653add..d227444 100644
+--- a/app/core/config.py
++++ b/app/core/config.py
+@@ -48,6 +48,24 @@ class Settings(BaseSettings):
+         description="Environment name. In production, X-User-ID fallback is disabled.",
+     )
+ 
++    # The X-User-ID header lets anyone act as any user, so it is OFF unless
++    # explicitly enabled (put ALLOW_DEV_AUTH=true in your local .env only).
++    # Previously it was on whenever ENVIRONMENT != "production", i.e. a
++    # forgotten env var silently left production wide open.
++    allow_dev_auth: bool = Field(
++        default=False,
++        description="Accept the X-User-ID header as identity. Local dev only.",
++    )
++
++    # Origins allowed to call the API from a browser (your React app).
++    cors_origins: list[str] = Field(
++        default=["http://localhost:5173", "http://localhost:3000"],
++        description='JSON list in env, e.g. CORS_ORIGINS=["https://app.example.com"]',
++    )
++
++    # Max AI chat requests per user per minute (0 disables the limiter).
++    ai_rate_limit_per_minute: int = Field(default=30, ge=0)
++
+ 
+ @lru_cache
+ def get_settings() -> Settings:
+diff --git a/app/core/rate_limit.py b/app/core/rate_limit.py
+new file mode 100644
+index 0000000..d91e3eb
+--- /dev/null
++++ b/app/core/rate_limit.py
+@@ -0,0 +1,53 @@
++"""Tiny in-memory per-user rate limiter for the expensive AI endpoints.
++
++Single-process only (fine for one uvicorn worker). With several workers or
++instances, move this to Redis. It exists so one user cannot saturate Ollama.
++"""
++
++from __future__ import annotations
++
++import time
++from collections import defaultdict, deque
++
++from fastapi import Depends
++
++from app.api.v1.deps import get_current_user_id
++from app.core.config import get_settings
++from app.core.exceptions import AppError
++
++
++class RateLimitedError(AppError):
++    status_code = 429
++    code = "RATE_LIMITED"
++
++
++class SlidingWindowLimiter:
++    def __init__(self) -> None:
++        self._hits: dict[str, deque[float]] = defaultdict(deque)
++
++    def check(self, key: str, limit: int, window: float = 60.0) -> float | None:
++        """Record a hit. Return None if allowed, else seconds to wait."""
++        if limit <= 0:
++            return None
++        now = time.monotonic()
++        q = self._hits[key]
++        while q and now - q[0] > window:
++            q.popleft()
++        if len(q) >= limit:
++            return max(0.0, window - (now - q[0]))
++        q.append(now)
++        return None
++
++    def reset(self) -> None:
++        self._hits.clear()
++
++
++limiter = SlidingWindowLimiter()
++
++
++async def ai_rate_limit(user_id: str = Depends(get_current_user_id)) -> None:
++    wait = limiter.check(user_id, get_settings().ai_rate_limit_per_minute)
++    if wait is not None:
++        raise RateLimitedError(
++            f"Too many requests. Try again in {int(wait) + 1}s."
++        )
+diff --git a/app/main.py b/app/main.py
+index 84c45cd..e5f5736 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -6,6 +6,7 @@ import uuid
+ from app.core.access_log import AccessLogMiddleware
+ 
+ from fastapi import FastAPI, Request
++from fastapi.middleware.cors import CORSMiddleware
+ from starlette.middleware.base import BaseHTTPMiddleware
+ from app.ai_engine.api.chat import router as ai_chat_router
+ from app.ai_engine.api.conversations import router as ai_conversations_router
+@@ -37,6 +38,13 @@ class RequestIdMiddleware(BaseHTTPMiddleware):
+ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+     configure_logging()
+     settings = get_settings()
++    if (
++        settings.environment == "production"
++        and settings.jwt_secret_key == "dev-secret-change-in-production"
++    ):
++        raise RuntimeError(
++            "JWT_SECRET_KEY must be set to a strong secret in production."
++        )
+     configure_ephemeris_path(settings.ephemeris_path)
+     initialize_transit_cache(max_size=1000)
+     await connect_to_mongo(settings)
+@@ -118,6 +126,16 @@ app = FastAPI(
+ 
+ app.add_middleware(AccessLogMiddleware)
+ app.add_middleware(RequestIdMiddleware)
++# Added last => outermost, so CORS headers are present on every response,
++# including errors. Needed for the React app on another origin.
++app.add_middleware(
++    CORSMiddleware,
++    allow_origins=get_settings().cors_origins,
++    allow_credentials=True,
++    allow_methods=["*"],
++    allow_headers=["*"],
++    expose_headers=["X-Request-ID"],
++)
+ register_exception_handlers(app)
+ 
+ app.include_router(api_router, prefix="/api/v1")
+@@ -125,7 +143,7 @@ app.include_router(api_router, prefix="/api/v1")
+ 
+ app.include_router(root_router, prefix="/api/v1")
+ app.include_router(ai_chat_router, prefix="/api/v1", tags=["ai"])
+-app.include_router(ai_conversations_router, prefix="/api/v1", tags=["ai"])   # ← add
++app.include_router(ai_conversations_router, prefix="/api/v1", tags=["ai"])
+ 
+ 
+ 
+diff --git a/requirements.txt b/requirements.txt
+index b4832c5..76e5b80 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -8,3 +8,5 @@ pysweph==2.10.3.6
+ PyJWT==2.10.1
+ pwdlib[argon2]==0.2.1
+ reportlab==4.2.5
++chromadb>=1.0,<2
++httpx>=0.27
+diff --git a/scripts/ingest_knowledge.py b/scripts/ingest_knowledge.py
+index 6ad3420..6d0b684 100644
+--- a/scripts/ingest_knowledge.py
++++ b/scripts/ingest_knowledge.py
+@@ -1,7 +1,11 @@
+ """CLI: ingest a text file into the RAG vector store.
+ 
+-Usage:
+-    python scripts/ingest_knowledge.py path/to/bphs.txt --title "BPHS Vol I"
++Usage (BPHS Vol I, with chapter / sloka / page metadata for citations):
++    python scripts/ingest_knowledge.py data/BPHS_Vol1.txt \
++        --title "Brihat Parashara Hora Shastra Vol I" \
++        --source BPHS_Vol1 --preset bphs-vol1
++
++Re-running is safe: chunks of the same --source are replaced, not duplicated.
+ """
+ 
+ from __future__ import annotations
+@@ -13,7 +17,12 @@ from pathlib import Path
+ 
+ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+ 
+-from app.ai_engine.retrieval.ingestion import ingest_file
++from app.ai_engine.retrieval.document_processor import (  # noqa: E402
++    BPHS_VOL1_CHAPTER_TITLES,
++)
++from app.ai_engine.retrieval.ingestion import ingest_file  # noqa: E402
++
++PRESETS = {"bphs-vol1": BPHS_VOL1_CHAPTER_TITLES}
+ 
+ 
+ async def main() -> None:
+@@ -22,6 +31,12 @@ async def main() -> None:
+     parser.add_argument("--title", required=True)
+     parser.add_argument("--source", default=None)
+     parser.add_argument("--chapter", default=None)
++    parser.add_argument(
++        "--preset",
++        choices=sorted(PRESETS),
++        default=None,
++        help="Known book layout; supplies clean chapter titles.",
++    )
+     args = parser.parse_args()
+ 
+     if not args.path.exists():
+@@ -33,9 +48,10 @@ async def main() -> None:
+         source=args.source,
+         title=args.title,
+         chapter=args.chapter,
++        chapter_titles=PRESETS.get(args.preset) if args.preset else None,
+     )
+     print(f"Ingested {count} chunks from {args.path}")
+ 
+ 
+ if __name__ == "__main__":
+-    asyncio.run(main())
+\ No newline at end of file
++    asyncio.run(main())
+diff --git a/tests/ai_engine/api/conftest.py b/tests/ai_engine/api/conftest.py
+index 184892a..6907c38 100644
+--- a/tests/ai_engine/api/conftest.py
++++ b/tests/ai_engine/api/conftest.py
+@@ -206,4 +206,13 @@ async def client(orchestrator, conversation_repo):
+ 
+ @pytest.fixture
+ def owned_profile_id() -> str:
+-    return OWNED_PROFILE
+\ No newline at end of file
++    return OWNED_PROFILE
++
++
++@pytest.fixture(autouse=True)
++def _reset_rate_limiter():
++    from app.core.rate_limit import limiter
++
++    limiter.reset()
++    yield
++    limiter.reset()
+diff --git a/tests/ai_engine/api/test_chat_stream.py b/tests/ai_engine/api/test_chat_stream.py
+index 58d8426..710ba52 100644
+--- a/tests/ai_engine/api/test_chat_stream.py
++++ b/tests/ai_engine/api/test_chat_stream.py
+@@ -90,4 +90,31 @@ async def test_stream_message_too_long_rejected(client, owned_profile_id):
+         json={"profile_id": owned_profile_id, "message": "x" * 5000},
+     )
+     # Schema-level max_length rejects at 422 before the endpoint runs.
+-    assert response.status_code == 422
+\ No newline at end of file
++    assert response.status_code == 422
++
++@pytest.mark.asyncio
++async def test_stream_unknown_profile_is_a_real_404_not_a_broken_stream(client):
++    """Preparation runs before streaming starts, so errors are normal JSON."""
++    response = await client.post(
++        "/api/v1/ai/chat/stream",
++        json={"profile_id": "prof_does_not_exist", "message": "hello"},
++    )
++    assert response.status_code == 404
++    assert "text/event-stream" not in response.headers["content-type"]
++    assert response.json()["error"]["code"] == "UNAUTHORIZED_PROFILE"
++
++
++@pytest.mark.asyncio
++async def test_chat_rate_limit_returns_429(client, owned_profile_id, monkeypatch):
++    from app.core import rate_limit
++
++    monkeypatch.setattr(
++        rate_limit, "get_settings",
++        lambda: type("S", (), {"ai_rate_limit_per_minute": 2})(),
++    )
++    body = {"profile_id": owned_profile_id, "message": "Tell me about my chart"}
++    codes = [
++        (await client.post("/api/v1/ai/chat", json=body)).status_code
++        for _ in range(3)
++    ]
++    assert codes == [200, 200, 429]
+diff --git a/tests/ai_engine/orchestration/test_orchestrator_citations.py b/tests/ai_engine/orchestration/test_orchestrator_citations.py
+new file mode 100644
+index 0000000..644a070
+--- /dev/null
++++ b/tests/ai_engine/orchestration/test_orchestrator_citations.py
+@@ -0,0 +1,113 @@
++"""Citations: only passages the answer cites are returned; stream errors."""
++
++from __future__ import annotations
++
++import json
++
++import pytest
++
++from app.ai_engine.context.context_builder import ContextBuilder
++from app.ai_engine.orchestration.orchestrator import Orchestrator
++from tests.ai_engine.tools.conftest import AUTH_USER, OWNED_PROFILE
++
++PASSAGES = [
++    {"id": 1, "title": "BPHS", "content": "Venus rules marriage.", "source": "b",
++     "chapter": "18", "sloka": "3", "page": 160},
++    {"id": 2, "title": "BPHS", "content": "Mars gives courage.", "source": "b",
++     "chapter": "3", "sloka": "9", "page": 30},
++]
++
++
++class _Retriever:
++    async def query_for_prompt(self, question):
++        return [dict(p) for p in PASSAGES]
++
++
++def _orch(llm, chart_service, dasha_service, transit_service, profile_service):
++    return Orchestrator(
++        llm=llm,
++        context_builder=ContextBuilder(),
++        chart_service=chart_service,
++        dasha_service=dasha_service,
++        transit_service=transit_service,
++        profile_service=profile_service,
++        retriever=_Retriever(),
++    )
++
++
++@pytest.mark.asyncio
++async def test_only_cited_passages_are_returned(
++    llm, chart_service, dasha_service, transit_service, profile_service
++):
++    llm.response_text = "Venus matters for marriage [1]."
++    res = await _orch(llm, chart_service, dasha_service, transit_service, profile_service).answer(
++        profile_id=OWNED_PROFILE, user_id=AUTH_USER, question="Explain Saturn in my chart",
++    )
++    assert [s["id"] for s in res.sources] == [1]
++    # RAG was used even though only one passage is cited.
++    assert "RETRIEVED_KNOWLEDGE" in res.data_used
++
++
++@pytest.mark.asyncio
++async def test_no_marker_means_no_sources(
++    llm, chart_service, dasha_service, transit_service, profile_service
++):
++    llm.response_text = "A general answer with no citation."
++    res = await _orch(llm, chart_service, dasha_service, transit_service, profile_service).answer(
++        profile_id=OWNED_PROFILE, user_id=AUTH_USER, question="Explain Saturn in my chart",
++    )
++    assert res.sources == []
++
++
++@pytest.mark.asyncio
++async def test_invented_marker_is_ignored(
++    llm, chart_service, dasha_service, transit_service, profile_service
++):
++    llm.response_text = "See [7] and also [2]."
++    res = await _orch(llm, chart_service, dasha_service, transit_service, profile_service).answer(
++        profile_id=OWNED_PROFILE, user_id=AUTH_USER, question="Explain Saturn in my chart",
++    )
++    assert [s["id"] for s in res.sources] == [2]
++
++
++@pytest.mark.asyncio
++async def test_stream_done_event_carries_cited_sources_and_message_id(
++    llm, chart_service, dasha_service, transit_service, profile_service
++):
++    llm.response_text = "Mars is about courage [2]."
++    orch = _orch(llm, chart_service, dasha_service, transit_service, profile_service)
++    events = []
++    async for chunk in orch.answer_stream(
++        profile_id=OWNED_PROFILE, user_id=AUTH_USER, question="Explain Mars in my chart",
++    ):
++        for line in chunk.splitlines():
++            if line.startswith("data: ") and line != "data: [DONE]":
++                events.append(json.loads(line[6:]))
++    start, done = events[0], events[-1]
++    assert done["type"] == "done"
++    assert [s["id"] for s in done["sources"]] == [2]
++    assert done["message_id"] == start["message_id"]
++
++
++@pytest.mark.asyncio
++async def test_mid_stream_failure_emits_error_event_not_exception(
++    llm, chart_service, dasha_service, transit_service, profile_service
++):
++    from app.ai_engine.exceptions import LLMTimeoutError
++
++    async def _boom(*, messages, temperature=None, max_tokens=None):
++        yield "partial "
++        raise LLMTimeoutError("timed out")
++
++    llm.generate_stream = _boom
++    orch = _orch(llm, chart_service, dasha_service, transit_service, profile_service)
++    lines = []
++    async for chunk in orch.answer_stream(
++        profile_id=OWNED_PROFILE, user_id=AUTH_USER, question="Explain Mars in my chart",
++    ):
++        lines.extend(l for l in chunk.splitlines() if l)
++    payloads = [json.loads(l[6:]) for l in lines if l.startswith("data: {")]
++    assert payloads[-1]["type"] == "error"
++    assert payloads[-1]["code"] == "LLM_TIMEOUT"
++    assert not any(p["type"] == "done" for p in payloads)
++    assert lines[-1] == "data: [DONE]"
+diff --git a/tests/ai_engine/orchestration/test_orchestrator_rag.py b/tests/ai_engine/orchestration/test_orchestrator_rag.py
+index d8390e2..d40cb6a 100644
+--- a/tests/ai_engine/orchestration/test_orchestrator_rag.py
++++ b/tests/ai_engine/orchestration/test_orchestrator_rag.py
+@@ -55,13 +55,17 @@ async def test_orchestrator_includes_retrieved_chunks_in_prompt(
+ ):
+     retriever = _FakeRetriever([
+         {
++            "id": 1,
+             "title": "BPHS Vol I",
+             "content": "Saturn in the 10th house gives authority.",
+             "source": "bphs",
+-            "chapter": "Judgement of Houses",
++            "chapter": "21",
++            "chapter_title": "Effects Of The 10th House",
++            "sloka": "5",
++            "page": 178,
+         }
+     ])
+-    llm.response_text = "Saturn in the 10th gives authority."
++    llm.response_text = "Saturn in the 10th gives authority [1]."
+     orch = _build(llm, chart_service, dasha_service, transit_service, profile_service, retriever)
+ 
+     result = await orch.answer(
+@@ -71,9 +75,16 @@ async def test_orchestrator_includes_retrieved_chunks_in_prompt(
+     assert retriever.calls == 1
+     assert "RETRIEVED_KNOWLEDGE" in result.data_used
+     assert result.sources[0]["title"] == "BPHS Vol I"
++    assert result.sources[0]["id"] == 1
++    assert result.sources[0]["cited"] is True
++    assert result.sources[0]["label"] == (
++        "BPHS Vol I, Ch. 21 (Effects Of The 10th House), sloka 5, p. 178"
++    )
++    assert result.message_id.startswith("msg_")
+     user_prompt = llm.calls[0]["messages"][-1]["content"]
+     assert "Saturn in the 10th house gives authority" in user_prompt
+-    assert "REFERENCE KNOWLEDGE" in user_prompt
++    assert "REFERENCE PASSAGES" in user_prompt
++    assert "[1] BPHS Vol I (Ch. 21, sloka 5)" in user_prompt
+ 
+ 
+ @pytest.mark.asyncio
+diff --git a/tests/ai_engine/prompts/test_system_prompt.py b/tests/ai_engine/prompts/test_system_prompt.py
+index 1c0364e..81971ca 100644
+--- a/tests/ai_engine/prompts/test_system_prompt.py
++++ b/tests/ai_engine/prompts/test_system_prompt.py
+@@ -106,8 +106,10 @@ def test_forbids_inventing_prior_questions():
+ 
+ def test_requires_source_citation():
+     lower = SYSTEM_PROMPT.lower()
+-    assert "cite" in lower or "name the source" in lower
+-    assert "according to" in lower
++    assert "cite" in lower
++    # Citations are numbered markers like [1], not a fixed opening phrase.
++    assert "[1]" in SYSTEM_PROMPT
++    assert "never invent a marker" in lower
+ 
+ def test_forbids_volunteering_adjacent_topics():
+     lower = SYSTEM_PROMPT.lower()
+@@ -123,11 +125,12 @@ def test_forbids_inventing_prior_questions():
+ 
+ 
+ def test_requires_source_citation_for_retrieved_knowledge():
+-    """Rule 22: retrieved content must be credited, not passed off as recall."""
+-    lower = SYSTEM_PROMPT.lower()
+-    assert "name the source" in lower
+-    assert "according to" in lower
+-    assert "retrieved reference knowledge" in lower
++    """Rule 24: retrieved content is credited by marker, not passed off as recall."""
++    lower = " ".join(SYSTEM_PROMPT.lower().split())
++    assert "numbered reference passage" in lower
++    assert "[1]" in SYSTEM_PROMPT
++    assert "your own general knowledge" in lower
++    assert "to a passage" in lower
+ 
+ 
+ def test_forbids_volunteering_adjacent_topics():
+diff --git a/tests/ai_engine/retrieval/test_ingestion.py b/tests/ai_engine/retrieval/test_ingestion.py
+index a5c7435..23cd9d2 100644
+--- a/tests/ai_engine/retrieval/test_ingestion.py
++++ b/tests/ai_engine/retrieval/test_ingestion.py
+@@ -51,4 +51,31 @@ async def test_ingest_is_idempotent(tmp_path):
+         embedder=_FakeEmbedder(), store=store,
+     )
+     # Second ingestion replaces; count stays the same.
+-    assert store.count() == 1
+\ No newline at end of file
++    assert store.count() == 1
++
++@pytest.mark.asyncio
++async def test_failed_embedding_keeps_existing_chunks(tmp_path):
++    """Ollama failing mid-ingest must not wipe the existing corpus."""
++    store = ChromaVectorStore(
++        AISettings(
++            rag_vector_store_path=str(tmp_path / "chroma"),
++            rag_collection_name="test3",
++        )
++    )
++    file = tmp_path / "doc.txt"
++    file.write_text("Paragraph.")
++    await ingest_file(
++        path=file, source="s", title="T",
++        embedder=_FakeEmbedder(), store=store,
++    )
++    assert store.count() == 1
++
++    class _Broken:
++        async def embed_batch(self, texts):
++            raise RuntimeError("ollama down")
++
++    with pytest.raises(RuntimeError):
++        await ingest_file(
++            path=file, source="s", title="T", embedder=_Broken(), store=store,
++        )
++    assert store.count() == 1
+diff --git a/tests/ai_engine/retrieval/test_structured_chunking.py b/tests/ai_engine/retrieval/test_structured_chunking.py
+new file mode 100644
+index 0000000..151b24d
+--- /dev/null
++++ b/tests/ai_engine/retrieval/test_structured_chunking.py
+@@ -0,0 +1,160 @@
++"""Structured BPHS chunking: chapter / sloka / page / kind metadata."""
++
++from __future__ import annotations
++
++from pathlib import Path
++
++import pytest
++
++from app.ai_engine.retrieval.citations import (
++    build_sources,
++    cited_ids,
++    format_label,
++)
++from app.ai_engine.retrieval.document_processor import (
++    BPHS_VOL1_CHAPTER_TITLES,
++    chunk_document,
++    chunk_text,
++    looks_structured,
++)
++
++SAMPLE = """
++Contents
++
++Chapter 1
++
++The Creation
++
++17
++
++Brihat Parasara Hora Sastra
++
++1-4. Offering his obeisance to all-knowing sage Parasara and with folded hands,
++Maitreya said, O Venerable, Astrology is the supreme limb of the Vedas and
++has three divisions, viz. Hora, Ganita and Samhita.
++
++Notes : Maitreya was Parasara's ardent disciple and the translator adds that
++Parasara was the father of Veda Vyasa according to tradition.
++
++5-8. Parasara answered, O Brahmin, your query about the creation of the
++universe is excellent and I shall now explain it in detail to you.
++
++Chapter 2
++
++18
++
++Brihat Parasara Hora Sastra
++
++1. Parasara : O Brahmin, the four incarnations, viz. Rama, Krishna, Narasimha
++and Varaha, are the principal manifestations of the Lord on this earth.
++
++Chapter 3
++
++19
++
++Brihat Parasara Hora Sastra
++
++1-2. Planets are the Sun, the Moon, Mars, Mercury, Jupiter, Venus, Saturn,
++Rahu and Ketu, the last two being shadowy nodal points of the Moon.
++
++3. The Sun is a malefic and a king, while Jupiter is a great benefic and a
++minister, as described by the sage in this very chapter of the text.
++"""
++
++# Enough markers to pass looks_structured()
++PADDING = "\n".join(f"{i}. Verse number {i} gives some classical result here." for i in range(1, 15))
++
++
++def _chunks():
++    text = SAMPLE + "\n\nChapter 4\n\n20\n\nBrihat Parasara Hora Sastra\n\n" + PADDING
++    return chunk_document(
++        text, source="B", title="BPHS", chapter_titles=BPHS_VOL1_CHAPTER_TITLES
++    )
++
++
++def test_structured_text_is_detected():
++    assert looks_structured(SAMPLE + PADDING)
++    assert not looks_structured("Just a paragraph.\n\nAnother one.")
++
++
++def test_chunks_carry_chapter_sloka_and_page():
++    chunks = _chunks()
++    first = chunks[0]
++    assert first.metadata["chapter"] == 1
++    assert first.metadata["chapter_title"] == "The Creation"
++    assert first.metadata["sloka"] == "1-4"
++    assert first.metadata["kind"] == "sloka"
++    assert first.metadata["page"] == 17
++
++
++def test_translator_notes_are_marked_as_commentary():
++    chunks = _chunks()
++    notes = [c for c in chunks if c.metadata["kind"] == "commentary"]
++    assert notes, "Notes: paragraph must become a commentary chunk"
++    assert notes[0].metadata["sloka"] == "1-4"  # belongs to the verse it follows
++    assert notes[0].text.startswith("Notes")
++
++
++def test_chapters_advance_and_are_not_mixed():
++    chunks = _chunks()
++    ch2 = [c for c in chunks if c.metadata["chapter"] == 2]
++    assert ch2 and "incarnations" in ch2[0].text
++    assert all("incarnations" not in c.text for c in chunks if c.metadata["chapter"] != 2)
++
++
++def test_embed_text_has_location_prefix_but_text_does_not():
++    c = _chunks()[0]
++    assert c.embed_text.startswith("BPHS | Chapter 1 (The Creation) | sloka 1-4")
++    assert "Chapter 1" not in c.text
++
++
++def test_chunk_ids_unique_and_deterministic():
++    a, b = _chunks(), _chunks()
++    assert [c.id for c in a] == [c.id for c in b]
++    assert len({c.id for c in a}) == len(a)
++
++
++def test_unstructured_text_falls_back_to_paragraph_chunks():
++    chunks = chunk_document("One.\n\nTwo.", source="x", title="X")
++    assert chunks and "kind" not in chunks[0].metadata
++    assert [c.text for c in chunks] == [c.text for c in chunk_text("One.\n\nTwo.", source="x")]
++
++
++# --------------------------------------------------------------- citations
++PASSAGES = [
++    {"id": 1, "title": "BPHS", "content": "a" * 400, "chapter": "24",
++     "chapter_title": "Effects Of The Bhava Lords", "sloka": "4", "page": 205},
++    {"id": 2, "title": "BPHS", "content": "b", "chapter": "3"},
++]
++
++
++def test_cited_ids_first_use_order_and_validation():
++    assert cited_ids("x [2] y [1] z [2] [9]", {1, 2}) == [2, 1]
++    assert cited_ids("", {1}) == []
++
++
++def test_label_and_snippet_truncation():
++    src = build_sources(PASSAGES, "see [1]")[0]
++    assert src["label"] == "BPHS, Ch. 24 (Effects Of The Bhava Lords), sloka 4, p. 205"
++    assert len(src["snippet"]) <= 300
++    assert format_label(PASSAGES[1]) == "BPHS, Ch. 3"
++
++
++@pytest.mark.skipif(
++    not (Path(__file__).resolve().parents[3] / "data" / "BPHS_Vol1.txt").exists(),
++    reason="BPHS text not present",
++)
++def test_real_bphs_has_full_chapter_and_sloka_coverage():
++    from app.ai_engine.retrieval.document_processor import load_text
++
++    path = Path(__file__).resolve().parents[3] / "data" / "BPHS_Vol1.txt"
++    chunks = chunk_document(
++        load_text(path), source="BPHS_Vol1", title="BPHS",
++        chapter_titles=BPHS_VOL1_CHAPTER_TITLES,
++    )
++    n = len(chunks)
++    assert n > 900
++    assert all("chapter" in c.metadata for c in chunks)
++    assert sum("sloka" in c.metadata for c in chunks) / n > 0.9
++    assert sum("chapter_title" in c.metadata for c in chunks) / n > 0.9
++    assert max(len(c.text) for c in chunks) <= 1300
+diff --git a/tests/unit/test_dev_auth_fail_closed.py b/tests/unit/test_dev_auth_fail_closed.py
+new file mode 100644
+index 0000000..a7b12fe
+--- /dev/null
++++ b/tests/unit/test_dev_auth_fail_closed.py
+@@ -0,0 +1,67 @@
++"""X-User-ID must be opt-in: a missing env var must not open production."""
++
++from __future__ import annotations
++
++import pytest
++from fastapi import HTTPException
++
++from app.core import auth
++from app.core.config import Settings
++
++
++def _settings(**kw) -> Settings:
++    return Settings(mongodb_uri="mongodb://x", **kw)
++
++
++@pytest.mark.asyncio
++async def test_header_rejected_by_default(monkeypatch):
++    monkeypatch.setattr(auth, "get_settings", lambda: _settings())
++    with pytest.raises(HTTPException) as e:
++        await auth.get_authenticated_user(x_user_id="victim", authorization=None)
++    assert e.value.status_code == 401
++
++
++@pytest.mark.asyncio
++async def test_header_accepted_only_when_explicitly_enabled(monkeypatch):
++    monkeypatch.setattr(auth, "get_settings", lambda: _settings(allow_dev_auth=True))
++    user = await auth.get_authenticated_user(x_user_id="dev1", authorization=None)
++    assert user.user_id == "dev1"
++
++
++@pytest.mark.asyncio
++async def test_header_rejected_in_production_even_if_enabled(monkeypatch):
++    monkeypatch.setattr(
++        auth, "get_settings",
++        lambda: _settings(allow_dev_auth=True, environment="production"),
++    )
++    with pytest.raises(HTTPException):
++        await auth.get_authenticated_user(x_user_id="dev1", authorization=None)
++
++
++def test_rate_limiter_blocks_after_limit():
++    from app.core.rate_limit import SlidingWindowLimiter
++
++    lim = SlidingWindowLimiter()
++    assert all(lim.check("u", 3) is None for _ in range(3))
++    assert lim.check("u", 3) is not None
++    assert lim.check("other", 3) is None
++    assert lim.check("u", 0) is None  # 0 disables
++
++
++def test_cors_preflight_allows_react_dev_origin():
++    from fastapi.testclient import TestClient
++
++    from app.main import app
++
++    # No lifespan (no Mongo needed): preflight is answered by the middleware.
++    client = TestClient(app)
++    r = client.options(
++        "/api/v1/ai/chat/stream",
++        headers={
++            "Origin": "http://localhost:5173",
++            "Access-Control-Request-Method": "POST",
++            "Access-Control-Request-Headers": "authorization,content-type",
++        },
++    )
++    assert r.status_code == 200
++    assert r.headers["access-control-allow-origin"] == "http://localhost:5173"

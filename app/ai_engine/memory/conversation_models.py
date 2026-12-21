@@ -37,6 +37,9 @@ class MessageDocument(BaseModel):
     # Optional metadata for observability, never shown to the LLM.
     intent: str | None = None
     data_used: list[str] = Field(default_factory=list)
+    # Cited classical-text passages (assistant messages only), so the
+    # frontend can re-render citations when it reloads a conversation.
+    sources: list[dict] = Field(default_factory=list)
 
 
 class ConversationDocument(BaseModel):

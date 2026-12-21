@@ -207,3 +207,12 @@ async def client(orchestrator, conversation_repo):
 @pytest.fixture
 def owned_profile_id() -> str:
     return OWNED_PROFILE
+
+
+@pytest.fixture(autouse=True)
+def _reset_rate_limiter():
+    from app.core.rate_limit import limiter
+
+    limiter.reset()
+    yield
+    limiter.reset()

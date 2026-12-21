@@ -63,6 +63,7 @@ class ConversationRepository:
                     created_at=m["created_at"],
                     intent=m.get("intent"),
                     data_used=m.get("data_used", []),
+                    sources=m.get("sources", []),
                 )
                 for m in doc.get("messages", [])
             ],
@@ -125,6 +126,7 @@ class ConversationRepository:
             "created_at": message.created_at,
             "intent": message.intent,
             "data_used": list(message.data_used),
+            "sources": list(message.sources),
         }
 
         result = await self._collection.find_one_and_update(

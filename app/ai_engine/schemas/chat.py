@@ -47,6 +47,29 @@ class ChatRequest(BaseModel):
     )
 
 
+class SourceRef(BaseModel):
+    """One classical-text passage the answer cites.
+
+    `id` is the [n] marker used inside the answer text, so the frontend can
+    turn "[2]" into a link / popover. `label` is ready to display.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: int | None = None
+    title: str = ""
+    source: str = ""
+    chapter: str | None = None
+    chapter_title: str | None = None
+    sloka: str | None = None
+    page: int | None = None
+    kind: str | None = None
+    score: float | None = None
+    label: str = ""
+    snippet: str = ""
+    cited: bool = True
+
+
 class DataUsedRef(BaseModel):
     """One data source that contributed to the answer.
 
@@ -86,8 +109,22 @@ class ChatResponse(BaseModel):
     message_id: str
     answer: str
     language: str
-    sources: list[dict] = Field(default_factory=list)
+    sources: list[SourceRef] = Field(default_factory=list)
     data_used: list[DataUsedRef] = Field(default_factory=list)
     tool_calls: list[ToolCallSummary] = Field(default_factory=list)
     intent: str
     generated_at: datetime
+
+class ChatRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    profile_id: str = Field(min_length=1, max_length=128)
+    message: str = Field(min_length=1, max_length=4000)
+    conversation_id: str | None = None
+    language: str = Field(default="auto", pattern="^(auto|en|hi|hinglish)$")
+    provider: str | None = Field(
+        default=None,
+        pattern="^(ollama|gemini)$",
+        description="Override the default LLM provider for this request. "
+                    "None = use the AI_LLM_PROVIDER from config.",
+    )

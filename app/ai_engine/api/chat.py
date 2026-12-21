@@ -26,6 +26,8 @@ from fastapi.responses import StreamingResponse
 
 from fastapi import APIRouter, Depends, status
 
+from app.core.rate_limit import ai_rate_limit
+
 from app.ai_engine.api.deps import get_llm_provider_dep, get_orchestrator
 from app.ai_engine.config import AISettings, get_ai_settings
 from app.ai_engine.exceptions import AIEngineError, LLMUnavailableError
@@ -39,13 +41,29 @@ from app.ai_engine.schemas.chat import (
 )
 from app.api.v1.deps import get_current_user_id
 
+from app.ai_engine.llm.provider_factory import get_llm_provider
+from app.ai_engine.config import AISettings, get_ai_settings
+
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
+def get_provider_for_request(
+    provider_name: str | None,
+    settings: AISettings,
+) -> LLMProvider:
+    """Resolve the provider for this request.
+
+    If provider_name is None, use the default from settings.
+    If provider_name is "ollama" or "gemini", use that provider.
+    """
+    if provider_name is None:
+        return get_llm_provider(settings)
+    return get_llm_provider(settings.model_copy(update={"ai_llm_provider": provider_name}))
 
 @router.post(
     "/ai/chat",
+    dependencies=[Depends(ai_rate_limit)],
     response_model=ChatResponse,
     status_code=status.HTTP_200_OK,
     summary="Ask a natural-language question about a birth profile.",
@@ -82,6 +100,8 @@ async def chat(
             f"Message too long ({len(body.message)} chars; "
             f"limit {settings.ai_max_message_chars})."
         )
+    
+    llm = get_provider_for_request(body.provider, settings)
 
     logger.info(
         "ai.chat: request",
@@ -98,7 +118,7 @@ async def chat(
         user_id=user_id,
         question=body.message,
         language=body.language,
-        conversation_id=body.conversation_id,   # ← ADD THIS
+        conversation_id=body.conversation_id
     )
 
     # conversation_id is echoed from the request in Phase 3. Phase 4 will
@@ -106,7 +126,9 @@ async def chat(
     # without a conversation_id gets a fresh one so the frontend contract
     # is stable — but nothing is stored yet.
     conversation_id = result.conversation_id or "conv_missing"
-    message_id = f"msg_{uuid.uuid4().hex}"
+    # Same id that was stored with the message, so GET /ai/conversations/{id}
+    # returns the message_id the client already holds.
+    message_id = result.message_id or f"msg_{uuid.uuid4().hex}"
 
     return ChatResponse(
         conversation_id=conversation_id,
@@ -129,6 +151,7 @@ async def chat(
 
 @router.post(
     "/ai/chat/stream",
+    dependencies=[Depends(ai_rate_limit)],
     summary="Stream a chat answer as Server-Sent Events.",
     responses={
         200: {"content": {"text/event-stream": {}}},
@@ -149,8 +172,12 @@ async def chat_stream(
       data: {"type":"start","conversation_id":"...","message_id":"...","intent":"..."}
       data: {"type":"delta","content":"..."}
       ...
-      data: {"type":"done","data_used":[...],"tool_calls":[...],"language":"..."}
+      data: {"type":"done","data_used":[...],"tool_calls":[...],"language":"...",
+             "sources":[...],"message_id":"..."}
       data: [DONE]
+
+    On a mid-stream failure `done` is replaced by
+      data: {"type":"error","code":"...","message":"..."}
     """
     if len(body.message) > settings.ai_max_message_chars:
         from app.ai_engine.exceptions import AstrologyServiceError
@@ -159,13 +186,22 @@ async def chat_stream(
             f"limit {settings.ai_max_message_chars})."
         )
 
+    # Run everything that can fail BEFORE streaming starts, so a missing
+    # profile / bad question / oversized prompt is a normal JSON error
+    # with the right HTTP status (404 / 4xx) instead of a broken stream.
+
+    llm = get_provider_for_request(body.provider, settings)
+    prepared = await orchestrator.prepare_turn(
+        profile_id=body.profile_id,
+        user_id=user_id,
+        question=body.message,
+        language=body.language,
+        conversation_id=body.conversation_id
+    )
+
     return StreamingResponse(
-        orchestrator.answer_stream(
-            profile_id=body.profile_id,
-            user_id=user_id,
-            question=body.message,
-            language=body.language,
-            conversation_id=body.conversation_id,
+        orchestrator.stream_prepared(
+            prepared, user_id=user_id, question=body.message
         ),
         media_type="text/event-stream",
         headers={
@@ -175,22 +211,10 @@ async def chat_stream(
     )
 
 
-@router.get(
-    "/ai/health",
-    summary="Report AI engine readiness.",
-    responses={
-        200: {"description": "Health status; may be unhealthy without erroring."},
-    },
-)
+@router.get("/ai/health")
 async def health(
     settings: AISettings = Depends(get_ai_settings),
 ) -> dict:
-    """Report AI readiness without raising.
-
-    Never returns 5xx. Returns {"ok": false, "reason": ...} when the
-    engine is disabled or the provider is unreachable, so local devs
-    can tell why chat is failing.
-    """
     if not settings.ai_enabled:
         return {
             "ok": False,
@@ -200,7 +224,7 @@ async def health(
         }
 
     try:
-        provider: LLMProvider = get_llm_provider_dep(settings)
+        provider: LLMProvider = get_llm_provider(settings)
     except AIEngineError as exc:
         return {
             "ok": False,
@@ -211,10 +235,27 @@ async def health(
 
     reachable = await provider.health_check()
     info = provider.get_model_info()
+
+    # Report both providers.
+    providers = {}
+    for name in ("ollama", "gemini"):
+        try:
+            override_settings = settings.model_copy(
+                update={"ai_llm_provider": name}
+            )
+            p = get_llm_provider(override_settings)
+            providers[name] = {
+                "available": await p.health_check(),
+                "model": p.get_model_info().model,
+            }
+        except Exception:
+            providers[name] = {"available": False, "model": None}
+
     return {
         "ok": reachable,
         "reason": None if reachable else "Provider health check failed.",
         "provider": info.provider,
         "model": info.model,
+        "providers": providers,
         "checked_at": datetime.now(timezone.utc).isoformat(),
     }

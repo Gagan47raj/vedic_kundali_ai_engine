@@ -48,6 +48,24 @@ class Settings(BaseSettings):
         description="Environment name. In production, X-User-ID fallback is disabled.",
     )
 
+    # The X-User-ID header lets anyone act as any user, so it is OFF unless
+    # explicitly enabled (put ALLOW_DEV_AUTH=true in your local .env only).
+    # Previously it was on whenever ENVIRONMENT != "production", i.e. a
+    # forgotten env var silently left production wide open.
+    allow_dev_auth: bool = Field(
+        default=False,
+        description="Accept the X-User-ID header as identity. Local dev only.",
+    )
+
+    # Origins allowed to call the API from a browser (your React app).
+    cors_origins: list[str] = Field(
+        default=["http://localhost:5173", "http://localhost:3000"],
+        description='JSON list in env, e.g. CORS_ORIGINS=["https://app.example.com"]',
+    )
+
+    # Max AI chat requests per user per minute (0 disables the limiter).
+    ai_rate_limit_per_minute: int = Field(default=30, ge=0)
+
 
 @lru_cache
 def get_settings() -> Settings:

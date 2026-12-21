@@ -26,7 +26,8 @@ _INTENT_FOCUS: dict[str, str] = {
         "lord, relevant planetary influences, Venus and Jupiter, and "
         "Navamsa (D9) or Dasha information when available. Explain "
         "supporting and conflicting indicators. Do not assume that "
-        "missing divisional-chart or planetary data exists."
+        "missing divisional-chart or planetary data exists. Lead with "
+        "the Dasha timing for the marriage period."
     ),
     "career_analysis": (
         "Focus on career-related factors: the 10th house and its lord, "
@@ -44,7 +45,8 @@ _INTENT_FOCUS: dict[str, str] = {
         "Focus on the applicable Mahadasha, Antardasha and other supplied "
         "Dasha levels. Relate their lords to their natal placements and "
         "relevant houses. Use only supplied Dasha dates and distinguish "
-        "calculated periods from traditional interpretations."
+        "calculated periods from traditional interpretations. Lead with "
+        "the Dasha period, not with a general verse."
     ),
     "yearly_forecast": (
         "Focus on the requested forecast period using available Dasha "
@@ -69,6 +71,7 @@ _INTENT_FOCUS: dict[str, str] = {
         "Avoid introducing unrelated chart topics."
     ),
 }
+
 
 def build_messages(
     *,
@@ -120,14 +123,27 @@ def build_messages(
 
     if knowledge_block is not None:
         sections.append(
-            "REFERENCE KNOWLEDGE (general interpretation only, "
-            "not user-specific facts).\n\n"
-            "MANDATORY CITATION: This section is present, so you MUST "
-            "cite the source. Begin your answer with "
-            "'According to <source title>...' and cite the source title "
-            "whenever you draw on this content. Answers that do not "
-            "cite the provided reference knowledge are non-compliant.\n\n"
-            "Reference content:\n" + knowledge_block
+            "REFERENCE PASSAGES (classical text; general interpretation "
+            "only, never user-specific facts).\n\n"
+            "CITATION RULES:\n"
+            "- Each passage has a number like [1]. When a sentence of "
+            "your answer is based on a passage, end that sentence with "
+            "its marker, e.g. \"... gives authority [2].\"\n"
+            "- Cite ONLY passages you actually used. Never cite a passage "
+            "that is not relevant to the question, and never invent a "
+            "number or a source.\n"
+            "- If none of the passages help, do not cite anything and do "
+            "not mention the passages at all.\n"
+            "- Facts about the user's chart come from CALCULATED CHART "
+            "DATA and are never cited. Passages marked (commentary) are "
+            "the translator's notes, not Parasara's verses.\n"
+            "- Do NOT include chapter numbers, sloka numbers, or page "
+            "numbers in your answer. Name the source only when you cite: "
+            "\"According to Brihat Parashara Hora Shastra...\".\n"
+            "- For a timing question (\"when will X happen?\"), answer "
+            "from the calculated Dasha periods, not from a verse's "
+            "mention of an age.\n\n"
+            "Passages:\n" + knowledge_block
         )
 
     intent_focus = _INTENT_FOCUS.get(intent or "")
@@ -173,6 +189,12 @@ def _serialize_knowledge(
 ) -> str | None:
     """Render retrieved reference snippets with their titles.
 
+    The chapter/sloka metadata is deliberately NOT included in the
+    prompt. The LLM should not cite chapter numbers (rule 24); the
+    metadata stays in the retrieval result so the frontend can show it
+    in the citation popover. The prompt only needs the title and the
+    passage text.
+
     If a snippet lacks a title, label it generically. Never fabricate a
     source. Return None when there is nothing to show.
     """
@@ -180,11 +202,15 @@ def _serialize_knowledge(
         return None
     lines: list[str] = []
     for i, item in enumerate(knowledge, start=1):
-        title = item.get("title") or f"Reference {i}"
+        # Use the retriever's id so [n] in the answer maps to metadata.
+        pid = item.get("id") or i
+        title = item.get("title") or f"Reference {pid}"
         content = (item.get("content") or "").strip()
         if not content:
             continue
-        lines.append(f"[{i}] {title}\n{content}")
+        # Title only — no chapter/sloka, no page. The LLM does not need
+        # them and must not cite them.
+        lines.append(f"[{pid}] {title}\n{content}")
     if not lines:
         return None
     return "\n\n".join(lines)

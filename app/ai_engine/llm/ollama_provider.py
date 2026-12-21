@@ -69,16 +69,24 @@ class OllamaProvider(LLMProvider):
             "model": self._model,
             "messages": messages,
             "stream": False,
+            "keep_alive": self._settings.ollama_keep_alive,
             "options": {
                 "temperature": (
                     self._settings.ai_temperature
                     if temperature is None
                     else temperature
                 ),
+                # Without num_ctx Ollama silently uses its small default
+                # and truncates the prompt (system rules + citation
+                # instructions are at the start and get cut first).
+                "num_ctx": self._settings.ai_max_context_tokens,
             },
         }
-        if max_tokens is not None:
-            payload["options"]["num_predict"] = max_tokens
+        payload["options"]["num_predict"] = (
+            max_tokens
+            if max_tokens is not None
+            else self._settings.ai_max_output_tokens
+        )
 
         try:
             async with httpx.AsyncClient(
@@ -146,17 +154,21 @@ class OllamaProvider(LLMProvider):
             "model": self._model,
             "messages": messages,
             "stream": True,
+            "keep_alive": self._settings.ollama_keep_alive,
             "options": {
                 "temperature": (
                     self._settings.ai_temperature
                     if temperature is None
                     else temperature
                 ),
-            "num_ctx": self._settings.ai_max_context_tokens,
+                "num_ctx": self._settings.ai_max_context_tokens,
             },
         }
-        if max_tokens is not None:
-            payload["options"]["num_predict"] = max_tokens
+        payload["options"]["num_predict"] = (
+            max_tokens
+            if max_tokens is not None
+            else self._settings.ai_max_output_tokens
+        )
 
         try:
             async with httpx.AsyncClient(

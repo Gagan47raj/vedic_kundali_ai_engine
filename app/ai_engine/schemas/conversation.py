@@ -6,6 +6,8 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.ai_engine.schemas.chat import SourceRef
+
 
 class MessageResponse(BaseModel):
     """One message in a conversation, as returned by the API."""
@@ -18,6 +20,7 @@ class MessageResponse(BaseModel):
     language: str
     intent: str | None = None
     data_used: list[str] = Field(default_factory=list)
+    sources: list[SourceRef] = Field(default_factory=list)
     created_at: datetime
 
 

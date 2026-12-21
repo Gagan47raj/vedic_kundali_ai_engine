@@ -84,11 +84,31 @@ class AISettings(BaseSettings):
         le=32768,
         description="Effective model context window. Used by the prompt-budget guard.",
     )
+    ai_max_output_tokens: int = Field(
+        default=1200,
+        ge=64,
+        le=8192,
+        description="Cap on generated tokens per answer (Ollama num_predict).",
+    )
+    ollama_keep_alive: str = Field(
+        default="30m",
+        description="How long Ollama keeps the model loaded after a request.",
+    )
     ai_max_tool_calls_per_request: int = Field(
         default=8,
         ge=1,
         le=32,
         description="Hard cap on astrology tool invocations per turn.",
+    )
+
+        # Gemini (Phase 8)
+    gemini_api_key: str = Field(
+        default="",
+        description="Gemini API key from Google AI Studio. Empty = disabled.",
+    )
+    gemini_model: str = Field(
+        default="gemini-2.5-flash",
+        description="Gemini model name. Free tier: gemini-2.5-flash or gemini-1.5-flash.",
     )
 
 

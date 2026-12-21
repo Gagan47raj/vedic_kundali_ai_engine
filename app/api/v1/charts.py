@@ -1,12 +1,22 @@
-
 """Chart API routes (v1)."""
 
+import asyncio
+import logging
+import re
+from datetime import datetime, timezone
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, status, Response
+from starlette.concurrency import run_in_threadpool
+
 from app.services.pdf_service import generate_kundali_pdf
 
-from app.api.v1.deps import get_chart_service, get_current_user_id
+from app.api.v1.deps import (
+    get_chart_service,
+    get_current_user_id,
+    get_dasha_service,
+    get_profile_service,
+)
 from app.domain.charts.divisional.registry import SUPPORTED_CHART_TYPES
 from app.schemas.avastha import AvasthaResponse
 from app.schemas.ashtakavarga import (
@@ -23,6 +33,11 @@ from app.schemas.shadbala import ShadbalaResponse
 from app.schemas.vimsopaka_bala import VimsopakaBalaResponse
 from app.schemas.yogas import YogasResponse
 from app.services.chart_service import ChartService
+from app.services.dasha_service import DashaService
+from app.services.profile_service import ProfileService
+from app.services.transit_service import TransitService
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/charts", tags=["charts"])
 
@@ -347,10 +362,34 @@ async def get_divisional_chart(
 
     return result
 
+async def _optional(label: str, awaitable):
+    """Await one report section; log and return None if it fails.
+
+    One broken calculation must not stop the whole PDF - the generator
+    simply leaves that section out.
+    """
+    try:
+        return await awaitable
+    except Exception:  # noqa: BLE001
+        logger.exception("PDF data source %r failed; section skipped", label)
+        return None
+
+
+def _pdf_filename(name: str, profile_id: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9]+", "_", name).strip("_")[:40]
+    return f"kundali_{slug or profile_id}.pdf"
+
+
 @router.get(
     "/{profile_id}/pdf",
-    summary="Download Kundali PDF",
-    description="Returns a printable PDF of the D1 chart.",
+    summary="Download complete Kundali PDF",
+    description=(
+        "Returns a printable PDF with the full report: birth details, "
+        "panchanga, D1 (north + south), planets, dignity, avastha, houses, "
+        "bhavabala, aspects, yogas, doshas, shadbala, vimsopaka, "
+        "ashtakavarga (SAV/BAV/shodhana/shodhya pinda), all divisional "
+        "charts, Vimshottari dasha and a current transit snapshot."
+    ),
     responses={
         200: {"content": {"application/pdf": {}}},
         404: {"description": "Profile not found"},
@@ -360,19 +399,98 @@ async def get_kundali_pdf(
     profile_id: str,
     user_id: Annotated[str, Depends(get_current_user_id)],
     service: Annotated[ChartService, Depends(get_chart_service)],
+    profile_service: Annotated[ProfileService, Depends(get_profile_service)],
+    dasha_service: Annotated[DashaService, Depends(get_dasha_service)],
 ) -> Response:
-    """Generate and return a PDF for the D1 chart."""
+    """Generate and return the complete PDF report."""
+    profile = await profile_service.get_profile(
+        profile_id=profile_id, user_id=user_id
+    )
     chart = await service.get_d1_chart(profile_id=profile_id, user_id=user_id)
-    if chart is None:
+    if profile is None or chart is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Profile {profile_id} not found.",
         )
-    pdf_bytes = generate_kundali_pdf(chart)
+
+    now = datetime.now(timezone.utc)
+    ids = {"profile_id": profile_id, "user_id": user_id}
+    transit_service = TransitService(profile_service)
+
+    divisional_types = list(SUPPORTED_CHART_TYPES)
+
+    async def _transit_positions():
+        return transit_service.get_positions(target_datetime=now)
+
+    (
+        vimsopaka, shadbala, sav, shodhya, shodhana, avastha, bhavabala,
+        yogas, doshas, panchanga, dasha_tree,
+        t_positions, t_houses, t_conjunctions,
+        *divisional_results,
+    ) = await asyncio.gather(
+        _optional("vimsopaka", service.get_vimsopaka_bala(**ids)),
+        _optional("shadbala", service.get_shadbala(**ids)),
+        _optional("sav", service.get_ashtakavarga_sav(**ids)),
+        _optional("shodhya", service.get_shodhya_pinda(**ids)),
+        _optional("shodhana", service.get_ashtakavarga_shodhana(**ids)),
+        _optional("avastha", service.get_avastha(**ids)),
+        _optional("bhavabala", service.get_bhavabala(**ids)),
+        _optional("yogas", service.get_yogas(**ids)),
+        _optional("doshas", service.get_doshas(**ids)),
+        _optional("panchanga", service.get_panchanga(**ids)),
+        _optional("dasha", dasha_service.get_dasha_tree(**ids)),
+        _optional("transit_positions", _transit_positions()),
+        _optional(
+            "transit_houses",
+            transit_service.get_transit_houses(target_datetime=now, **ids),
+        ),
+        _optional(
+            "transit_conjunctions",
+            transit_service.get_transit_conjunctions(target_datetime=now, **ids),
+        ),
+        *[
+            _optional(
+                f"divisional_{ct}",
+                service.get_divisional_chart(chart_type=ct, **ids),
+            )
+            for ct in divisional_types
+        ],
+    )
+
+    divisional = {
+        ct: result
+        for ct, result in zip(divisional_types, divisional_results)
+        if result is not None
+    }
+
+    # ReportLab is CPU-bound and synchronous: keep it off the event loop.
+    pdf_bytes = await run_in_threadpool(
+        generate_kundali_pdf,
+        chart,
+        vimsopaka,
+        shadbala,
+        sav,
+        shodhya,
+        profile=profile,
+        panchanga=panchanga,
+        avastha=avastha,
+        bhavabala=bhavabala,
+        yogas=yogas,
+        doshas=doshas,
+        shodhana=shodhana,
+        divisional=divisional,
+        dasha_tree=dasha_tree,
+        transit_positions=t_positions,
+        transit_houses=t_houses,
+        transit_conjunctions=t_conjunctions,
+        generated_at=now,
+    )
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
         headers={
-            "Content-Disposition": f'attachment; filename="kundali_{profile_id}.pdf"',
+            "Content-Disposition": (
+                f'attachment; filename="{_pdf_filename(profile.name, profile_id)}"'
+            ),
         },
     )

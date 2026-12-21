@@ -36,6 +36,17 @@ class DeltaEvent(BaseModel):
     content: str
 
 
+class ErrorEvent(BaseModel):
+    """Emitted instead of `done` when generation fails after the stream
+    has started (HTTP status is already 200 by then). Nothing is saved."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["error"] = "error"
+    code: str
+    message: str
+
+
 class DoneEvent(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -44,3 +55,4 @@ class DoneEvent(BaseModel):
     tool_calls: list[dict]
     language: str
     sources: list[dict] = Field(default_factory=list)
+    message_id: str | None = None
