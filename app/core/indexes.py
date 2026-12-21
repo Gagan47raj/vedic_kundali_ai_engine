@@ -72,3 +72,16 @@ async def ensure_indexes(db: AsyncDatabase) -> None:
     logger.info(
         "MongoDB indexes ensured for collections: users, profiles, conversations"
     )
+
+    # interpretation panel: one cached document per profile, and one
+    # verification answer per (profile, period)
+    await db.interpretations.create_index(
+        [("profile_id", ASCENDING)],
+        unique=True,
+        name="uq_interpretations_profile_id",
+    )
+    await db.interpretation_verifications.create_index(
+        [("profile_id", ASCENDING), ("period_id", ASCENDING)],
+        unique=True,
+        name="uq_interpretation_verifications_profile_period",
+    )

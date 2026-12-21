@@ -11,9 +11,11 @@ stable from day one.
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class ChatRequest(BaseModel):
@@ -45,6 +47,21 @@ class ChatRequest(BaseModel):
         pattern="^(auto|en|hi|hinglish)$",
         description="Response language, or 'auto' to detect from the message.",
     )
+    focus_context: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "Optional small JSON snippet from one interpretation-panel card "
+            "('Ask AI deeper'). When present the prompt carries only this "
+            "snippet plus the ascendant, which keeps the answer fast."
+        ),
+    )
+
+    @field_validator("focus_context")
+    @classmethod
+    def _focus_context_small(cls, value):
+        if value is not None and len(json.dumps(value, default=str)) > 2500:
+            raise ValueError("focus_context is too large (max 2500 characters).")
+        return value
 
 
 class SourceRef(BaseModel):
@@ -114,17 +131,3 @@ class ChatResponse(BaseModel):
     tool_calls: list[ToolCallSummary] = Field(default_factory=list)
     intent: str
     generated_at: datetime
-
-class ChatRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    profile_id: str = Field(min_length=1, max_length=128)
-    message: str = Field(min_length=1, max_length=4000)
-    conversation_id: str | None = None
-    language: str = Field(default="auto", pattern="^(auto|en|hi|hinglish)$")
-    provider: str | None = Field(
-        default=None,
-        pattern="^(ollama|gemini)$",
-        description="Override the default LLM provider for this request. "
-                    "None = use the AI_LLM_PROVIDER from config.",
-    )

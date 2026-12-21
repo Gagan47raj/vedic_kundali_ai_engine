@@ -19,9 +19,11 @@ from app.ai_engine.orchestration.orchestrator import Orchestrator
 from app.api.v1.deps import (
     get_chart_service,
     get_dasha_service,
+    get_interpretation_service,
     get_kundali_snapshot_service,
     get_profile_service,
 )
+from app.services.interpretation_service import InterpretationService
 from app.services.kundali_snapshot_service import KundaliSnapshotService
 from app.services.chart_service import ChartService
 from app.services.dasha_service import DashaService
@@ -96,6 +98,7 @@ def get_orchestrator(
     memory: ConversationMemory = Depends(get_conversation_memory),
     retriever: Retriever | None = Depends(get_retriever),
     settings: AISettings = Depends(get_ai_settings),
+    interpretation: InterpretationService = Depends(get_interpretation_service),
 ) -> Orchestrator:
     """Assemble a fresh Orchestrator per request.
 
@@ -112,4 +115,9 @@ def get_orchestrator(
         memory=memory,
         retriever=retriever,
         settings=settings,
+        milestones_provider=lambda profile_id, user_id: (
+            interpretation.milestones_for_prompt(
+                profile_id=profile_id, user_id=user_id
+            )
+        ),
     )

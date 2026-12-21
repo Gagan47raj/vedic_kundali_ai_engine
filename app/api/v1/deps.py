@@ -8,12 +8,14 @@ from pymongo.asynchronous.database import AsyncDatabase
 
 from app.core.auth import AuthenticatedUser, get_authenticated_user
 from app.core.database import get_database
+from app.repositories.interpretation_repo import InterpretationRepository
 from app.repositories.kundali_repo import KundaliSnapshotRepository
 from app.repositories.profile_repo import ProfileRepository
 from app.schemas.pagination import PaginationParams
 from app.services.chart_service import ChartService
 from app.services.compatibility_service import CompatibilityService
 from app.services.dasha_service import DashaService
+from app.services.interpretation_service import InterpretationService
 from app.services.kundali_snapshot_service import KundaliSnapshotService
 from app.services.profile_service import ProfileService
 
@@ -53,6 +55,18 @@ def get_kundali_snapshot_service(
         profile_service=profile_service,
         chart_service=chart_service,
         dasha_service=dasha_service,
+    )
+
+
+def get_interpretation_service(
+    db: AsyncDatabase = Depends(get_database),
+    profile_service: ProfileService = Depends(get_profile_service),
+    snapshot_service: KundaliSnapshotService = Depends(get_kundali_snapshot_service),
+) -> InterpretationService:
+    return InterpretationService(
+        repo=InterpretationRepository(db),
+        profile_service=profile_service,
+        snapshot_service=snapshot_service,
     )
 
 

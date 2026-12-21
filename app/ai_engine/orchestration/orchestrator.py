@@ -16,7 +16,6 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator
 
-from app.ai_engine import llm
 from app.ai_engine.config import AISettings, get_ai_settings
 from app.ai_engine.context.context_builder import ContextBuilder
 from app.ai_engine.context.context_models import ChartContext
@@ -99,7 +98,10 @@ class Orchestrator:
         memory: ConversationMemory | None = None,
         retriever=None,
         settings: AISettings | None = None,
+        milestones_provider=None,
     ) -> None:
+        # async callable (profile_id, user_id) -> list[str]; optional.
+        self._milestones_provider = milestones_provider
         self._llm = llm
         self._builder = context_builder
         self._chart_service = chart_service
@@ -123,15 +125,15 @@ class Orchestrator:
         question: str,
         language: str = "auto",
         conversation_id: str | None = None,
+        focus_context: dict | None = None,
     ) -> ChatAnswer:
-        active_llm = llm or self._llm
-        
         prepared = await self._prepare(
             profile_id=profile_id,
             user_id=user_id,
             question=question,
             language=language,
-            conversation_id=conversation_id
+            conversation_id=conversation_id,
+            focus_context=focus_context,
         )
 
         try:
@@ -177,6 +179,7 @@ class Orchestrator:
         question: str,
         language: str = "auto",
         conversation_id: str | None = None,
+        focus_context: dict | None = None,
     ) -> _PreparedTurn:
         """Do everything that can fail BEFORE the first streamed byte.
 
@@ -190,6 +193,7 @@ class Orchestrator:
             question=question,
             language=language,
             conversation_id=conversation_id,
+            focus_context=focus_context,
         )
 
     async def answer_stream(
@@ -206,8 +210,6 @@ class Orchestrator:
         The HTTP endpoint calls prepare_turn() itself and then
         stream_prepared(), so preparation errors are real HTTP errors.
         """
-        active_llm = llm or self._llm
-
         prepared = await self.prepare_turn(
             profile_id=profile_id,
             user_id=user_id,
@@ -296,9 +298,8 @@ class Orchestrator:
         question: str,
         language: str,
         conversation_id: str | None,
+        focus_context: dict | None = None,
     ) -> _PreparedTurn:
-        active_llm = llm or self._llm
-        
         if not question or not question.strip():
             raise AstrologyServiceError("Empty question.")
 
@@ -430,7 +431,21 @@ class Orchestrator:
                 logger.exception("Knowledge retrieval failed")
                 retrieved = []
 
+        milestones: list[str] = []
+        if self._milestones_provider is not None:
+            try:
+                milestones = await self._milestones_provider(
+                    profile_id, user_id
+                )
+            except Exception:
+                logger.exception("Verified-milestone lookup failed")
+                milestones = []
+
         data_used = list(context.data_used)
+        if milestones:
+            data_used.append("VERIFIED_MILESTONES")
+        if focus_context:
+            data_used.append("SELECTED_CARD")
 
         # Number the passages so the LLM can cite them as [n]; the client
         # only receives the ones the answer really cites (see build_sources).
@@ -446,6 +461,8 @@ class Orchestrator:
             conversation_history=history,
             retrieved_knowledge=retrieved,
             intent=resolution.intent,
+            verified_milestones=milestones,
+            focus_context=focus_context,
         )
 
         # Prompt budget guard. Leave room for the answer, and shed old
@@ -465,6 +482,8 @@ class Orchestrator:
                 conversation_history=history,
                 retrieved_knowledge=retrieved,
                 intent=resolution.intent,
+                verified_milestones=milestones,
+                focus_context=focus_context,
             )
             estimated_tokens = _estimate_tokens(messages)
         if estimated_tokens > effective:

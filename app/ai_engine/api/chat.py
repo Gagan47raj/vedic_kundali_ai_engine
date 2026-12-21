@@ -41,25 +41,10 @@ from app.ai_engine.schemas.chat import (
 )
 from app.api.v1.deps import get_current_user_id
 
-from app.ai_engine.llm.provider_factory import get_llm_provider
-from app.ai_engine.config import AISettings, get_ai_settings
-
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
-def get_provider_for_request(
-    provider_name: str | None,
-    settings: AISettings,
-) -> LLMProvider:
-    """Resolve the provider for this request.
-
-    If provider_name is None, use the default from settings.
-    If provider_name is "ollama" or "gemini", use that provider.
-    """
-    if provider_name is None:
-        return get_llm_provider(settings)
-    return get_llm_provider(settings.model_copy(update={"ai_llm_provider": provider_name}))
 
 @router.post(
     "/ai/chat",
@@ -100,8 +85,6 @@ async def chat(
             f"Message too long ({len(body.message)} chars; "
             f"limit {settings.ai_max_message_chars})."
         )
-    
-    llm = get_provider_for_request(body.provider, settings)
 
     logger.info(
         "ai.chat: request",
@@ -118,7 +101,8 @@ async def chat(
         user_id=user_id,
         question=body.message,
         language=body.language,
-        conversation_id=body.conversation_id
+        conversation_id=body.conversation_id,
+        focus_context=body.focus_context,
     )
 
     # conversation_id is echoed from the request in Phase 3. Phase 4 will
@@ -189,14 +173,13 @@ async def chat_stream(
     # Run everything that can fail BEFORE streaming starts, so a missing
     # profile / bad question / oversized prompt is a normal JSON error
     # with the right HTTP status (404 / 4xx) instead of a broken stream.
-
-    llm = get_provider_for_request(body.provider, settings)
     prepared = await orchestrator.prepare_turn(
         profile_id=body.profile_id,
         user_id=user_id,
         question=body.message,
         language=body.language,
-        conversation_id=body.conversation_id
+        conversation_id=body.conversation_id,
+        focus_context=body.focus_context,
     )
 
     return StreamingResponse(
@@ -211,10 +194,22 @@ async def chat_stream(
     )
 
 
-@router.get("/ai/health")
+@router.get(
+    "/ai/health",
+    summary="Report AI engine readiness.",
+    responses={
+        200: {"description": "Health status; may be unhealthy without erroring."},
+    },
+)
 async def health(
     settings: AISettings = Depends(get_ai_settings),
 ) -> dict:
+    """Report AI readiness without raising.
+
+    Never returns 5xx. Returns {"ok": false, "reason": ...} when the
+    engine is disabled or the provider is unreachable, so local devs
+    can tell why chat is failing.
+    """
     if not settings.ai_enabled:
         return {
             "ok": False,
@@ -224,7 +219,7 @@ async def health(
         }
 
     try:
-        provider: LLMProvider = get_llm_provider(settings)
+        provider: LLMProvider = get_llm_provider_dep(settings)
     except AIEngineError as exc:
         return {
             "ok": False,
@@ -235,27 +230,10 @@ async def health(
 
     reachable = await provider.health_check()
     info = provider.get_model_info()
-
-    # Report both providers.
-    providers = {}
-    for name in ("ollama", "gemini"):
-        try:
-            override_settings = settings.model_copy(
-                update={"ai_llm_provider": name}
-            )
-            p = get_llm_provider(override_settings)
-            providers[name] = {
-                "available": await p.health_check(),
-                "model": p.get_model_info().model,
-            }
-        except Exception:
-            providers[name] = {"available": False, "model": None}
-
     return {
         "ok": reachable,
         "reason": None if reachable else "Provider health check failed.",
         "provider": info.provider,
         "model": info.model,
-        "providers": providers,
         "checked_at": datetime.now(timezone.utc).isoformat(),
     }
