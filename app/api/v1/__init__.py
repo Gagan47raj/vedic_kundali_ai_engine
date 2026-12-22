@@ -3,7 +3,7 @@
 from fastapi import APIRouter
 
 from app.api.v1 import (
-    auth, charts, compatibility, dasha, health, interpretation, profiles, transits,
+    auth, career, charts, daily_gochar, muhurat, compatibility, dasha, health, interpretation, profiles, transits,
     cosmic, kundali,
 )
 from app.schemas.api import ApiRootResponse, EndpointInfo
@@ -19,6 +19,9 @@ api_router.include_router(compatibility.router, tags=["compatibility"])
 api_router.include_router(auth.router, tags=["auth"])
 api_router.include_router(cosmic.router, tags=["cosmic"])
 api_router.include_router(interpretation.router, tags=["interpretation"])
+api_router.include_router(career.router, tags=["career"])
+api_router.include_router(daily_gochar.router, tags=["daily-gochar"])
+api_router.include_router(muhurat.router, tags=["muhurat"])
 
 root_router = APIRouter()
 

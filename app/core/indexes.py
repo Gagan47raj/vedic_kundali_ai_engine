@@ -85,3 +85,17 @@ async def ensure_indexes(db: AsyncDatabase) -> None:
         unique=True,
         name="uq_interpretation_verifications_profile_period",
     )
+
+    # career alignment: one cached document per profile
+    await db.career_alignments.create_index(
+        [("profile_id", ASCENDING)],
+        unique=True,
+        name="uq_career_alignments_profile_id",
+    )
+
+    # daily gochar: one cached card per profile per local date
+    await db.daily_gochar.create_index(
+        [("profile_id", ASCENDING), ("date", ASCENDING)],
+        unique=True,
+        name="uq_daily_gochar_profile_date",
+    )
